@@ -87,7 +87,7 @@
 环境要求：**macOS 13.0+** · **Swift 5.9+**（已安装 `xcode-select --install` 即可，无任何第三方 Swift Package 依赖）。
 
 ```bash
-git clone https://github.com/<your-username>/DITAutoImport.git
+git clone https://github.com/Totechnology/DITAutoImport.git
 cd DITAutoImport
 
 # 运行全量自动化测试（70+ 安全与转码用例，末尾输出 ALL PASS）
