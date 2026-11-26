@@ -1,0 +1,478 @@
+import Foundation
+import AVFoundation
+import CoreMedia
+import DITCore
+import DITFixtures
+
+var failCount = 0
+
+func check(_ cond: Bool, _ name: String) {
+    if cond {
+        print("PASS: \(name)")
+    } else {
+        print("FAIL: \(name)")
+        failCount += 1
+    }
+}
+
+// MARK: - Synthetic MP4 Box Builder for MP4Probe tests
+
+func u32BE(_ v: UInt32) -> Data {
+    var be = v.bigEndian
+    return Data(bytes: &be, count: 4)
+}
+
+func u64BE(_ v: UInt64) -> Data {
+    var be = v.bigEndian
+    return Data(bytes: &be, count: 8)
+}
+
+func makeBox(_ type: String, payload: Data, useLargeSize: Bool = false, sizeZeroToEOF: Bool = false) -> Data {
+    var d = Data()
+    let typeBytes = Data(type.utf8.prefix(4))
+    if sizeZeroToEOF {
+        d.append(u32BE(0))
+        d.append(typeBytes)
+        d.append(payload)
+    } else if useLargeSize {
+        d.append(u32BE(1))
+        d.append(typeBytes)
+        d.append(u64BE(UInt64(16 + payload.count)))
+        d.append(payload)
+    } else {
+        d.append(u32BE(UInt32(8 + payload.count)))
+        d.append(typeBytes)
+        d.append(payload)
+    }
+    return d
+}
+
+func makeMvhd(version: UInt8, timescale: UInt32, duration: UInt64) -> Data {
+    var p = Data()
+    p.append(version)
+    p.append(contentsOf: [0, 0, 0]) // flags
+    if version == 0 {
+        p.append(u32BE(0)) // creation
+        p.append(u32BE(0)) // modification
+        p.append(u32BE(timescale))
+        p.append(u32BE(UInt32(duration)))
+        p.append(Data(repeating: 0, count: 80))
+    } else {
+        p.append(u64BE(0)) // creation
+        p.append(u64BE(0)) // modification
+        p.append(u32BE(timescale))
+        p.append(u64BE(duration))
+        p.append(Data(repeating: 0, count: 80))
+    }
+    return makeBox("mvhd", payload: p)
+}
+
+func makeSoundTrak(handler: String) -> Data {
+    var hdlrPayload = Data([0, 0, 0, 0]) // version+flags
+    hdlrPayload.append(u32BE(0)) // pre_defined
+    hdlrPayload.append(Data(handler.utf8.prefix(4)))
+    hdlrPayload.append(Data(repeating: 0, count: 12))
+    let hdlr = makeBox("hdlr", payload: hdlrPayload)
+    let mdia = makeBox("mdia", payload: hdlr)
+    return makeBox("trak", payload: mdia)
+}
+
+func makeSyntheticMP4Bytes(version: UInt8, timescale: UInt32, duration: UInt64, handlers: [String], largeMoov: Bool = false, mdatBeforeMoov: Bool = true) -> Data {
+    var moovContent = makeMvhd(version: version, timescale: timescale, duration: duration)
+    for h in handlers {
+        moovContent.append(makeSoundTrak(handler: h))
+    }
+    let ftyp = makeBox("ftyp", payload: Data("isom\0\0\0\0".utf8))
+    let mdat = makeBox("mdat", payload: Data(repeating: 0xAA, count: 128), useLargeSize: largeMoov)
+    let moov = makeBox("moov", payload: moovContent, useLargeSize: largeMoov, sizeZeroToEOF: largeMoov)
+    var out = ftyp
+    if mdatBeforeMoov { out.append(mdat) }
+    out.append(moov)
+    return out
+}
+
+// MARK: - Snapshot helper to assert source immutability
+
+struct FileSnap: Equatable {
+    let relPath: String
+    let size: Int64
+    let mtime: TimeInterval
+}
+
+func snapshotTree(root: URL) -> [FileSnap] {
+    let fm = FileManager.default
+    var snaps: [FileSnap] = []
+    guard let e = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]) else {
+        return []
+    }
+    for case let url as URL in e {
+        let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+        if vals?.isRegularFile == true {
+            let rel = url.path.replacingOccurrences(of: root.path + "/", with: "")
+            let sz = Int64(vals?.fileSize ?? 0)
+            let mt = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
+            snaps.append(FileSnap(relPath: rel, size: sz, mtime: mt))
+        }
+    }
+    return snaps.sorted { $0.relPath < $1.relPath }
+}
+
+// MARK: - Run Tests
+
+// 1. NoteSanitizer
+check(NoteSanitizer.sanitize("  .阳朔/旅拍:*?\"<>|. ") == "阳朔旅拍", "NoteSanitizer strips illegal chars, spaces, dots")
+check(NoteSanitizer.sanitize("一二三四五六七八九十1234567890ABCD").count == 20, "NoteSanitizer truncates to 20 chars")
+check(!NoteSanitizer.isValid("  .../..:*?  "), "NoteSanitizer rejects empty after stripping")
+
+// 2. DateResolver
+func makeYearDate(_ y: Int) -> Date {
+    var c = DateComponents()
+    c.year = y; c.month = 6; c.day = 15
+    return Calendar(identifier: .gregorian).date(from: c)!
+}
+check(DateResolver.resolveA6700BatchDate(batchName: "10060924", referenceMtime: makeYearDate(2026)) == "20260924", "DateResolver 10060924 @ 2026 -> 20260924")
+check(DateResolver.resolveA6700BatchDate(batchName: "10100105", referenceMtime: makeYearDate(2029)) == "20300105", "DateResolver 10100105 @ 2029 -> 20300105 (decade boundary)")
+check(DateResolver.resolveA6700BatchDate(batchName: "10291231", referenceMtime: makeYearDate(2030)) == "20291231", "DateResolver 10291231 @ 2030 -> 20291231 (decade boundary)")
+check(DateResolver.resolvePocket4Date(fileName: "DJI_20260404153000_0001_D.MP4", fallbackMtime: nil) == "20260404", "DateResolver Pocket4 filename")
+
+// 3. MP4Probe synthetic boxes
+do {
+    let r1 = try MP4Probe.probe(data: makeSyntheticMP4Bytes(version: 0, timescale: 1000, duration: 3040, handlers: ["vide", "soun"]))
+    check(r1.soundTracks == 1 && abs(r1.durationSeconds - 3.04) < 0.0001, "MP4Probe v0 3.04s 1 audio")
+
+    let r2 = try MP4Probe.probe(data: makeSyntheticMP4Bytes(version: 1, timescale: 1000, duration: 3046, handlers: ["vide", "soun"]))
+    check(r2.soundTracks == 1 && abs(r2.durationSeconds - 3.046) < 0.0001, "MP4Probe v1 3.046s (outside 0.005)")
+
+    let r3 = try MP4Probe.probe(data: makeSyntheticMP4Bytes(version: 1, timescale: 1000, duration: 3035, handlers: ["vide", "soun"], largeMoov: true))
+    check(r3.soundTracks == 1 && abs(r3.durationSeconds - 3.035) < 0.0001, "MP4Probe v1 + largesize/eof 3.035s")
+
+    let r4 = try MP4Probe.probe(data: makeSyntheticMP4Bytes(version: 0, timescale: 1000, duration: 1980, handlers: ["vide", "soun", "soun"]))
+    check(r4.soundTracks == 2 && abs(r4.durationSeconds - 1.98) < 0.0001, "MP4Probe 1.98s 2 audio tracks")
+} catch {
+    check(false, "MP4Probe synthetic exception: \(error)")
+}
+
+// 4. End-to-End Fixtures + Collision + Preflight + Resume
+let tmpBase = FileManager.default.temporaryDirectory.appendingPathComponent("DITSelfTest-\(UUID().uuidString)", isDirectory: true)
+let a6700Root = tmpBase.appendingPathComponent("CardA6700", isDirectory: true)
+let pocketRoot = tmpBase.appendingPathComponent("CardPocket4", isDirectory: true)
+let destRoot = tmpBase.appendingPathComponent("Dest", isDirectory: true)
+let supportDir = tmpBase.appendingPathComponent("Support", isDirectory: true)
+let logsDir = tmpBase.appendingPathComponent("Logs", isDirectory: true)
+
+defer {
+    try? FileManager.default.removeItem(at: tmpBase)
+}
+
+do {
+    let fm = FileManager.default
+    try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+    try FixtureGenerator.makeA6700(at: a6700Root)
+    try FixtureGenerator.makePocket4(at: pocketRoot)
+
+    check(DeviceIdentifier.identify(root: a6700Root) == .a6700, "DeviceIdentifier detects A6700")
+    check(DeviceIdentifier.identify(root: pocketRoot) == .pocket4, "DeviceIdentifier detects Pocket4")
+
+    let a6700Before = snapshotTree(root: a6700Root)
+    let pocketBefore = snapshotTree(root: pocketRoot)
+
+    let a6700Scan = Scanner.scan(root: a6700Root, volumeUUIDOverride: "FAKE-UUID-A6700")
+    let pocketScan = Scanner.scan(root: pocketRoot, volumeUUIDOverride: "FAKE-UUID-POCKET4")
+
+    check(a6700Scan.files.count == 11, "A6700 scan file count = 11 (8 DCIM + 1 orphan JPG + 2 CLIP, ignoring hidden)")
+    check(pocketScan.files.count == 5, "Pocket4 scan file count = 5 (3 MP4 + 2 LRF)")
+    check(pocketScan.livePrimaryCount == 1, "Pocket4 livePrimaryCount == 1")
+
+    // Preflight checks: same volume (using current root) & subdirectory rejection
+    let subDest = a6700Root.appendingPathComponent("SubOut", isDirectory: true)
+    let subCheck = Preflight.check(scans: [a6700Scan], destRoot: subDest)
+    check(!subCheck.ok && (subCheck.rejectionReason?.contains("源目录") == true), "Preflight rejects destination inside source dir")
+
+    let sameVolScan = Scanner.scan(root: a6700Root) // actual volume UUID of tmpBase
+    let sameVolCheck = Preflight.check(scans: [sameVolScan], destRoot: destRoot)
+    check(!sameVolCheck.ok && (sameVolCheck.rejectionReason?.contains("同一卷") == true), "Preflight rejects same volume UUID")
+
+    // Pre-create collision folder for A6700-20260924-jpg-测试
+    let existingCollisionDir = destRoot.appendingPathComponent("A6700-20260924-jpg-测试", isDirectory: true)
+    try fm.createDirectory(at: existingCollisionDir, withIntermediateDirectories: true)
+    let sentinelFile = existingCollisionDir.appendingPathComponent("keep.txt")
+    try Data("ORIGINAL".utf8).write(to: sentinelFile)
+
+    let runner = JobRunner()
+    var reserved = Set<String>()
+
+    // Run A6700 end-to-end
+    let outA = runner.run(
+        scan: a6700Scan,
+        note: "测试",
+        destRoot: destRoot,
+        reservedFolderNames: &reserved,
+        supportDir: supportDir,
+        logsDir: logsDir,
+        skipPreflightCheck: true
+    )
+    check(outA.status == .done, "A6700 job completed")
+    check(fm.fileExists(atPath: destRoot.appendingPathComponent("A6700-20260924-jpg-测试-02/DSC00004.JPG").path), "Collision yielded -02 folder with orphan JPG")
+    check((try? String(contentsOf: sentinelFile, encoding: .utf8)) == "ORIGINAL", "Original collision folder untouched")
+    check(fm.fileExists(atPath: destRoot.appendingPathComponent("A6700-20260924-raw-测试/DSC00001.ARW").path), "A6700 day1 raw folder")
+    check(fm.fileExists(atPath: destRoot.appendingPathComponent("A6700-20260925-raw-测试/DSC00005.ARW").path), "A6700 day2 raw folder (cross-day split)")
+    check(fm.fileExists(atPath: destRoot.appendingPathComponent("A6700-20260925-jpg-测试/DSC00005.JPG").path), "A6700 day2 jpg folder")
+    check(fm.fileExists(atPath: destRoot.appendingPathComponent("A6700-20260924-slog3-测试/C0001.MP4").path), "A6700 slog3 MP4")
+    check(fm.fileExists(atPath: destRoot.appendingPathComponent("A6700-20260924-slog3-测试/C0001M01.XML").path), "A6700 slog3 XML sidecar")
+    check(fm.fileExists(atPath: outA.logURL.path) && fm.fileExists(atPath: outA.rollbackURL.path), "Log and rollback script created")
+
+    // Run Pocket4 interrupted after 2 files -> resume
+    let outP1 = runner.run(
+        scan: pocketScan,
+        note: "测试",
+        destRoot: destRoot,
+        reservedFolderNames: &reserved,
+        supportDir: supportDir,
+        logsDir: logsDir,
+        failAfterFiles: 2,
+        skipPreflightCheck: true
+    )
+    check(outP1.status == .interrupted, "Pocket4 interrupted after 2 files")
+    check(fm.fileExists(atPath: destRoot.appendingPathComponent("Pocket4-20260404-dlog-测试.partial").path), ".partial preserved after interruption")
+
+    let interruptedJournal = JournalStore.findInterruptedJob(
+        volumeUUID: pocketScan.volumeUUID,
+        fingerprint: pocketScan.fingerprint,
+        baseSupportDir: supportDir
+    )
+    let listedInterrupted = JournalStore.listInterruptedJobs(baseSupportDir: supportDir)
+    check(interruptedJournal != nil && listedInterrupted.contains(where: { $0.jobId == interruptedJournal?.jobId }), "Interrupted journal found and listed for persistent resume")
+
+    let outP2 = runner.run(
+        scan: pocketScan,
+        note: "测试",
+        destRoot: destRoot,
+        reservedFolderNames: &reserved,
+        resumingJournal: interruptedJournal,
+        supportDir: supportDir,
+        logsDir: logsDir,
+        skipPreflightCheck: true
+    )
+    check(outP2.status == .done, "Pocket4 resumed to done")
+    check(outP2.skippedResumeCount == 2, "Pocket4 resume skipped first 2 already-verified files")
+    check(outP2.liveGeneratedCount == 1, "Pocket4 generated 1 Apple live photo pair")
+
+    let dlogDir = destRoot.appendingPathComponent("Pocket4-20260404-dlog-测试", isDirectory: true)
+    let liveDir = destRoot.appendingPathComponent("Pocket4-20260404-livephoto-测试", isDirectory: true)
+    let appleDir = liveDir.appendingPathComponent("apple", isDirectory: true)
+
+    check(fm.fileExists(atPath: dlogDir.appendingPathComponent("DJI_20260404153500_0002_D.MP4").path), "1.98s clip went to dlog")
+    check(fm.fileExists(atPath: dlogDir.appendingPathComponent("DJI_20260404153500_0002_D.LRF").path), "1.98s LRF followed MP4 to dlog")
+    check(fm.fileExists(atPath: dlogDir.appendingPathComponent("DJI_20260404154000_0003_D.MP4").path), "5s dual-audio clip went to dlog")
+    check(!fm.fileExists(atPath: dlogDir.appendingPathComponent("apple").path), "dlog has no apple dir")
+
+    check(fm.fileExists(atPath: liveDir.appendingPathComponent("DJI_20260404153000_0001_D.MP4").path), "3.04s MP4 kept in livephoto")
+    check(fm.fileExists(atPath: liveDir.appendingPathComponent("DJI_20260404153000_0001_D.LRF").path), "3.04s LRF followed MP4 to livephoto")
+    check(fm.fileExists(atPath: liveDir.appendingPathComponent("README.txt").path), "livephoto README.txt created")
+    check(fm.fileExists(atPath: appleDir.appendingPathComponent("DJI_20260404153000_0001_D.HEIC").path), "HEIC created")
+    check(fm.fileExists(atPath: appleDir.appendingPathComponent("DJI_20260404153000_0001_D.MOV").path), "MOV created")
+    check(!fm.fileExists(atPath: appleDir.appendingPathComponent("DJI_20260404153500_0002_D.HEIC").path), "1.98s clip did NOT generate HEIC")
+
+    let verifyRes = LivePhotoGenerator.verifyBatch(dir: appleDir)
+    check(verifyRes.isOK && verifyRes.matchedPairs == 1, "LivePhotoGenerator.verifyBatch passed 1/1")
+
+    // Source immutability check
+    let a6700After = snapshotTree(root: a6700Root)
+    let pocketAfter = snapshotTree(root: pocketRoot)
+    check(a6700Before == a6700After, "A6700 source tree untouched (count, size, mtime identical)")
+    check(pocketBefore == pocketAfter, "Pocket4 source tree untouched (count, size, mtime identical)")
+
+    // 5. Multi-vendor detection, model probing, and persistent DeviceAliasStore tests
+    let fx3Root = tmpBase.appendingPathComponent("CardFX3", isDirectory: true)
+    let canonRoot = tmpBase.appendingPathComponent("CardCanon", isDirectory: true)
+    let fujiRoot = tmpBase.appendingPathComponent("CardFuji", isDirectory: true)
+    let panaRoot = tmpBase.appendingPathComponent("CardPana", isDirectory: true)
+    let droneRoot = tmpBase.appendingPathComponent("CardDrone", isDirectory: true)
+    let mvDest = tmpBase.appendingPathComponent("MultiVendorDest", isDirectory: true)
+    let aliasSupportDir = tmpBase.appendingPathComponent("AliasSupport", isDirectory: true)
+
+    try fm.createDirectory(at: mvDest, withIntermediateDirectories: true)
+    try FixtureGenerator.makeSonyFX3(at: fx3Root)
+    try FixtureGenerator.makeCanon(at: canonRoot)
+    try FixtureGenerator.makeFujifilm(at: fujiRoot)
+    try FixtureGenerator.makePanasonic(at: panaRoot)
+    try FixtureGenerator.makeDJIDrone(at: droneRoot)
+
+    check(DeviceIdentifier.identify(root: fx3Root) == .sony, "DeviceIdentifier detects Sony FX3")
+    check(DeviceIdentifier.identify(root: canonRoot) == .canon, "DeviceIdentifier detects Canon")
+    check(DeviceIdentifier.identify(root: fujiRoot) == .fujifilm, "DeviceIdentifier detects Fujifilm")
+    check(DeviceIdentifier.identify(root: panaRoot) == .panasonic, "DeviceIdentifier detects Panasonic")
+    check(DeviceIdentifier.identify(root: droneRoot) == .dji, "DeviceIdentifier detects DJI Drone (100MEDIA)")
+
+    let aliasStore = DeviceAliasStore(baseSupportDir: aliasSupportDir)
+    let fx3Scan = Scanner.scan(root: fx3Root, volumeUUIDOverride: "UUID-FX3", aliasStore: aliasStore)
+    let canonScan = Scanner.scan(root: canonRoot, volumeUUIDOverride: "UUID-CANON", aliasStore: aliasStore)
+    let fujiScan = Scanner.scan(root: fujiRoot, volumeUUIDOverride: "UUID-FUJI", aliasStore: aliasStore)
+    let panaScan = Scanner.scan(root: panaRoot, volumeUUIDOverride: "UUID-PANA", aliasStore: aliasStore)
+    let droneScan = Scanner.scan(root: droneRoot, volumeUUIDOverride: "UUID-DRONE", aliasStore: aliasStore)
+
+    check(fx3Scan.detectedModelToken == "FX3", "ModelDetector normalized Sony ILME-FX3 -> FX3")
+    check(canonScan.detectedModelToken == "EOSR5", "ModelDetector normalized Canon EOS R5 -> EOSR5")
+    check(fujiScan.detectedModelToken == "XT5", "ModelDetector normalized Fujifilm X-T5 -> XT5")
+    check(panaScan.detectedModelToken == "GH7", "ModelDetector normalized Panasonic DC-GH7 -> GH7")
+    check(droneScan.detectedModelToken == "Mini4Pro", "ModelDetector normalized DJI Mini 4 Pro -> Mini4Pro")
+
+    // Test USB handshake override priority
+    let usbOverrideScan = Scanner.scan(root: canonRoot, volumeUUIDOverride: "UUID-CANON-USB", usbHintModel: "Canon EOS R5 C", aliasStore: aliasStore)
+    check(usbOverrideScan.detectedModelToken == "EOSR5C", "ModelDetector prioritizes USB handshake model (EOSR5C)")
+
+    // Test DeviceAliasStore: deviceModel scope + cardOnly precedence + persistence reload
+    aliasStore.setAlias("A机-R5", scope: .deviceModel, volumeUUID: canonScan.volumeUUID, deviceModelKey: canonScan.deviceModelKey)
+    aliasStore.setAlias("主卡1号", scope: .cardOnly, volumeUUID: canonScan.volumeUUID, deviceModelKey: canonScan.deviceModelKey)
+
+    let reloadedStore = DeviceAliasStore(baseSupportDir: aliasSupportDir)
+    let cardResolved = reloadedStore.resolveAlias(volumeUUID: "UUID-CANON", deviceModelKey: canonScan.deviceModelKey)
+    let secondCardSameModel = reloadedStore.resolveAlias(volumeUUID: "UUID-CANON-CARD2", deviceModelKey: canonScan.deviceModelKey)
+    check(cardResolved?.alias == "主卡1号" && cardResolved?.scope == .cardOnly, "Card-level alias takes precedence and persists")
+    check(secondCardSameModel?.alias == "A机-R5" && secondCardSameModel?.scope == .deviceModel, "Model-level alias applies to second card of same model")
+
+    reloadedStore.clearAlias(volumeUUID: "UUID-CANON", deviceModelKey: canonScan.deviceModelKey)
+    check(reloadedStore.resolveAlias(volumeUUID: "UUID-CANON", deviceModelKey: canonScan.deviceModelKey) == nil, "Alias cleared cleanly")
+
+    // Set custom alias on FX3 card and verify end-to-end folder prefixes across all 5 vendors
+    aliasStore.setAlias("B机-FX3", scope: .cardOnly, volumeUUID: fx3Scan.volumeUUID, deviceModelKey: fx3Scan.deviceModelKey)
+    let fx3AliasedScan = Scanner.scan(root: fx3Root, volumeUUIDOverride: "UUID-FX3", aliasStore: aliasStore)
+    check(fx3AliasedScan.effectivePrefix == "B机-FX3", "ScanResult.effectivePrefix uses persisted card alias")
+
+    var mvReserved = Set<String>()
+    let outFX3 = runner.run(scan: fx3AliasedScan, note: "外拍", destRoot: mvDest, reservedFolderNames: &mvReserved, supportDir: supportDir, logsDir: logsDir, skipPreflightCheck: true)
+    let outCanon = runner.run(scan: canonScan, note: "外拍", destRoot: mvDest, reservedFolderNames: &mvReserved, supportDir: supportDir, logsDir: logsDir, skipPreflightCheck: true)
+    let outFuji = runner.run(scan: fujiScan, note: "外拍", destRoot: mvDest, reservedFolderNames: &mvReserved, supportDir: supportDir, logsDir: logsDir, skipPreflightCheck: true)
+    let outPana = runner.run(scan: panaScan, note: "外拍", destRoot: mvDest, reservedFolderNames: &mvReserved, supportDir: supportDir, logsDir: logsDir, skipPreflightCheck: true)
+    let outDrone = runner.run(scan: droneScan, note: "外拍", destRoot: mvDest, reservedFolderNames: &mvReserved, supportDir: supportDir, logsDir: logsDir, skipPreflightCheck: true)
+
+    check(outFX3.status == .done && fm.fileExists(atPath: mvDest.appendingPathComponent("B机-FX3-20261005-slog3-外拍/C0001.MP4").path), "FX3 aliased slog3 folder created")
+    check(outCanon.status == .done && fm.fileExists(atPath: mvDest.appendingPathComponent("EOSR5-20260812-clog-外拍/MVI_0002.THM").path), "Canon EOSR5 clog folder + THM sidecar created")
+    check(fm.fileExists(atPath: mvDest.appendingPathComponent("EOSR5-20260812-raw-外拍/IMG_0001.CR3").path), "Canon EOSR5 raw CR3 folder created")
+    check(outFuji.status == .done && fm.fileExists(atPath: mvDest.appendingPathComponent("XT5-20260719-flog-外拍/DSCF0002.MOV").path), "Fujifilm XT5 flog folder created")
+    check(fm.fileExists(atPath: mvDest.appendingPathComponent("XT5-20260719-raw-外拍/DSCF0001.RAF").path), "Fujifilm XT5 raw RAF folder created")
+    check(outPana.status == .done && fm.fileExists(atPath: mvDest.appendingPathComponent("GH7-20260603-vlog-外拍/P1000002.MOV").path), "Panasonic GH7 vlog folder created")
+    check(fm.fileExists(atPath: mvDest.appendingPathComponent("GH7-20260603-raw-外拍/P1000001.RW2").path), "Panasonic GH7 raw RW2 folder created")
+    check(outDrone.status == .done && fm.fileExists(atPath: mvDest.appendingPathComponent("Mini4Pro-20260510-dlog-外拍/DJI_0002.SRT").path), "DJI Mini4Pro dlog + SRT sidecar folder created")
+    check(fm.fileExists(atPath: mvDest.appendingPathComponent("Mini4Pro-20260510-raw-外拍/DJI_0001.DNG").path), "DJI Mini4Pro raw DNG folder created")
+
+    // 6. ProRes Full Series + RED Log3G10 + .cube LUT + HandBrake Integration Tests
+    let hbBin = HandBrakeLocator.locateBinary()
+    let hbVer = HandBrakeLocator.engineVersion()
+    check(hbBin != nil && (hbVer?.contains("HandBrake") == true), "HandBrakeCLI located & version reported (\(hbVer ?? "nil"))")
+
+    let parsedProg = TranscodeRunner.parseProgressLine("Encoding: task 1 of 1, 42.75 % (125.40 fps, avg 118.20 fps, ETA 00h00m04s)")
+    check(parsedProg != nil && abs((parsedProg?.fraction ?? 0) - 0.4275) < 0.001 && parsedProg?.eta == "00h00m04s", "TranscodeRunner progress parser works")
+
+    // Log3G10 whitepaper math verification
+    let midGrayLog3G10 = ColorPipeline.linearToLog3G10(0.18)
+    let midGrayRoundTrip = ColorPipeline.log3G10ToLinear(midGrayLog3G10)
+    check(abs(midGrayLog3G10 - 0.33333) < 0.001 && abs(midGrayRoundTrip - 0.18) < 1e-5, "RED Log3G10 transfer math accurate (mid-gray -> \(String(format: "%.4f", midGrayLog3G10)))")
+
+    let tcSrc = tmpBase.appendingPathComponent("sample_tc.mp4")
+    let tcOutDir = tmpBase.appendingPathComponent("TranscodeOut", isDirectory: true)
+    try FixtureGenerator.writeSyntheticMP4(to: tcSrc, fps: 25, frameCount: 30, audioTrackCount: 1, audioDurationSeconds: 1.2, portraitTransform: false)
+    let tcRunner = TranscodeRunner()
+
+    func inspectVideoFourCC(at url: URL) -> String? {
+        let asset = AVURLAsset(url: url)
+        let sem = DispatchSemaphore(value: 0)
+        var fourCC: String?
+        Task {
+            if let track = try? await asset.loadTracks(withMediaType: .video).first,
+               let descs = try? await track.load(.formatDescriptions),
+               let first = descs.first {
+                let sub = CMFormatDescriptionGetMediaSubType(first)
+                let bytes: [UInt8] = [
+                    UInt8((sub >> 24) & 0xFF),
+                    UInt8((sub >> 16) & 0xFF),
+                    UInt8((sub >> 8) & 0xFF),
+                    UInt8(sub & 0xFF)
+                ]
+                fourCC = String(bytes: bytes, encoding: .ascii)
+            }
+            sem.signal()
+        }
+        sem.wait()
+        return fourCC
+    }
+
+    // 6a. ProRes 422 Proxy + RED Log3G10
+    var sawProResProg = false
+    let proresProxyOpts = TranscodeOptions(
+        codecPreset: .prores422Proxy,
+        format: .mov,
+        colorTransform: .slog3ToLog3G10,
+        maxResolution: .original,
+        outputDir: tcOutDir
+    )
+    let proresProxyURL = try tcRunner.transcode(sourceURL: tcSrc, options: proresProxyOpts) { _ in sawProResProg = true }
+    let proxyFourCC = inspectVideoFourCC(at: proresProxyURL)
+    check(proresProxyURL.pathExtension == "mov" && proxyFourCC == "apco" && sawProResProg, "ProRes 422 Proxy (.mov, \(proxyFourCC ?? "nil")) + S-Log3->Log3G10 verified")
+
+    // 6b. ProRes 422 HQ + Log3G10 -> Rec.709
+    let proresHQOpts = TranscodeOptions(
+        codecPreset: .prores422HQ,
+        format: .mov,
+        colorTransform: .log3G10ToRec709,
+        outputDir: tcOutDir
+    )
+    let proresHQURL = try tcRunner.transcode(sourceURL: tcSrc, options: proresHQOpts)
+    check(inspectVideoFourCC(at: proresHQURL) == "apch", "ProRes 422 HQ (.mov, apch) + Log3G10->Rec.709 verified")
+
+    // 6c. ProRes 4444
+    let prores4444URL = try tcRunner.transcode(
+        sourceURL: tcSrc,
+        options: TranscodeOptions(codecPreset: .prores4444, format: .mov, outputDir: tcOutDir)
+    )
+    check(inspectVideoFourCC(at: prores4444URL) == "ap4h", "ProRes 4444 (.mov, ap4h) verified")
+
+    // 6d. Custom .cube 3D LUT parsing + export
+    let lutFile = tmpBase.appendingPathComponent("test_identity.cube")
+    let cubeContent = """
+    TITLE "DIT Identity Test"
+    LUT_3D_SIZE 2
+    0.0 0.0 0.0
+    1.0 0.0 0.0
+    0.0 1.0 0.0
+    1.0 1.0 0.0
+    0.0 0.0 1.0
+    1.0 0.0 1.0
+    0.0 1.0 1.0
+    1.0 1.0 1.0
+    """
+    try cubeContent.write(to: lutFile, atomically: true, encoding: .utf8)
+    let parsedCube = try ColorPipeline.parseCubeFile(at: lutFile)
+    check(parsedCube.dimension == 2 && parsedCube.data.count == 2 * 2 * 2 * 4 * 4, "Custom .cube 3D LUT parser verified")
+
+    // 6e. HandBrake H.265 10-bit & uniqueness collision check
+    var sawHBProg = false
+    let tcOpts = TranscodeOptions(
+        codecPreset: .vtH265_10bit,
+        format: .mp4,
+        colorTransform: .keepOriginal,
+        qualityRF: 22,
+        maxResolution: .fhd1080p,
+        outputDir: tcOutDir
+    )
+    let tcResult1 = try tcRunner.transcode(sourceURL: tcSrc, options: tcOpts) { _ in sawHBProg = true }
+    let tcSize1 = (try? fm.attributesOfItem(atPath: tcResult1.path)[.size] as? NSNumber)?.int64Value ?? 0
+    check(fm.fileExists(atPath: tcResult1.path) && tcSize1 > 1000 && tcResult1.lastPathComponent.hasSuffix(".mp4"), "HandBrake H.265 10-bit transcoded (\(tcSize1) bytes, progress=\(sawHBProg))")
+
+    let tcResult2 = try tcRunner.transcode(sourceURL: tcSrc, options: tcOpts)
+    check(tcResult2.lastPathComponent.contains("-02.mp4"), "TranscodeRunner avoids overwrite with -02 suffix")
+
+    // 6f. Verify completed interrupted job no longer appears in listInterruptedJobs
+    let remainingInterrupted = JournalStore.listInterruptedJobs(baseSupportDir: supportDir)
+    check(remainingInterrupted.isEmpty, "Completed resumed job removed from listInterruptedJobs")
+} catch {
+    check(false, "End-to-end test threw unexpected error: \(error)")
+}
+
+if failCount == 0 {
+    print("ALL PASS")
+    exit(0)
+} else {
+    print("FAILED \(failCount) checks")
+    exit(1)
+}

@@ -1,0 +1,25 @@
+# Changelog
+
+## [1.2.0] - 2026-11-26
+### Added
+- **Universal macOS Installer (`.dmg`)**: Added reproducible `scripts/build-dmg.sh` and `scripts/fetch-handbrake-cli.sh` producing a Universal (`arm64 + x86_64`) `.dmg` image with drag-to-Applications layout and SHA-256 verification.
+- **Professional Cinema Transcode Engine (`DITCore` GPU + HandBrake 1.11.2)**:
+  - Native GPU-accelerated `ProResLogTranscoder` supporting the full **Apple ProRes** family in `.mov`: `ProRes 422 Proxy`, `ProRes 422 LT`, `ProRes 422`, `ProRes 422 HQ`, `ProRes 4444`, and `ProRes 4444 XQ`.
+  - Exact mathematical **RED Log3G10 / REDWideGamutRGB** color space pipeline (`ColorPipeline`): Rec.709 / Sony S-Log3 / DJI D-Log / Canon C-Log3 / Fujifilm F-Log2 / Panasonic V-Log -> `RED Log3G10` or `Rec.709`, `Log3G10 -> Rec.709`, plus custom `.cube` 3D LUT support.
+  - Expanded HandBrake codec matrix: `Avid DNxHR (LB / SQ / HQ / HQX 10-bit / 444)`, `H.265 10-bit`, `x265 10-bit / 12-bit`, `x264 10-bit`, `SVT-AV1 10-bit`, `VP9 10-bit`, and lossless `FFV1`.
+- **Inline Video Transcode on Import**: Detects video files in selected camera cards and optionally triggers synchronized transcoding into `<destination>/transcoded/` right after checksum verification completes.
+- **Nano Banana Device Carousel & Connected Cable View**: Interactive disconnected showcase carousel (`_off` illustrations with red `×`) and dynamic per-device connected cards (`_on` green-cable illustrations) matching exact connected card count.
+- **Session-Clean Completed History + Persistent Interrupted Resume**: Completed tasks auto-clear on app restart while interrupted `.partial` + `journal.json` tasks stay visible and resumable across restarts.
+
+### Changed
+- Restored the clean Version 4 Braun Ceramic White two-column workspace with the leftmost 2-tab rail (`导卡` / `转码`) and moved the primary `"开始安全导入"` CTA centered to the bottom of the right column.
+
+## [1.1.0] - 2026-11-26
+### Added
+- 5-vendor automatic recognition (`Sony`, `DJI`, `Canon`, `Fujifilm`, `Panasonic`) via folder structure + USB IOKit handshake + EXIF/XML/MP4 model detection.
+- Persistent card-level / model-level naming (`device_aliases.json`).
+- Embedded `HandBrakeCLI 1.11.2` video transcode workbench tab.
+
+## [1.0.0] - 2026-11-26
+### Added
+- Initial native macOS DIT import app with read-only source scanning, `.partial` staging, count/size/MD5 full verification, DJI 3.04s single-audio clip -> Apple Live Photo (`HEIC + MOV`) generator, independent post-commit audit, timestamped logs, and `--apply` Trash rollback scripts.

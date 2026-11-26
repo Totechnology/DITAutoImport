@@ -1,0 +1,2 @@
+HandBrakeCLI (~101 MB) is intentionally omitted from Git tracking to stay below GitHub's 100 MB file limit.
+Run `./scripts/fetch-handbrake-cli.sh` (or `./scripts/build-app.sh`) to automatically download and sign official HandBrakeCLI 1.11.2.

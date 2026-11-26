@@ -1,0 +1,20 @@
+# macOS / SwiftPM / Xcode
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.build/
+.swiftpm/
+build/
+xcuserdata/
+*.xcodeproj
+
+# Third-party large checkouts & >100MB fetched binaries
+third_party/
+Resources/Bin/HandBrakeCLI
+
+# Release artifacts
+*.dmg
+*.dmg.sha256
+*.zip
+*.app/
