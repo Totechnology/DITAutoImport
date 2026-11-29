@@ -265,8 +265,7 @@ public enum TranscodeResolutionCap: String, CaseIterable, Codable, Identifiable,
 public struct TranscodeOptions: Sendable {
     public var codecPreset: TranscodeCodecPreset
     public var format: TranscodeContainer
-    public var colorTransform: ColorSpaceTransform
-    public var customLUTURL: URL?
+    public var grading: ColorGradingConfig
     public var qualityRF: Int
     public var maxResolution: TranscodeResolutionCap
     public var outputDir: URL
@@ -274,8 +273,7 @@ public struct TranscodeOptions: Sendable {
     public init(
         codecPreset: TranscodeCodecPreset = .prores422HQ,
         format: TranscodeContainer? = nil,
-        colorTransform: ColorSpaceTransform = .keepOriginal,
-        customLUTURL: URL? = nil,
+        grading: ColorGradingConfig = ColorGradingConfig(),
         qualityRF: Int = 20,
         maxResolution: TranscodeResolutionCap = .original,
         outputDir: URL = TranscodeOptions.defaultOutputDir()
@@ -284,8 +282,7 @@ public struct TranscodeOptions: Sendable {
         let resolvedFormat = format.flatMap { codecPreset.supportedContainers.contains($0) ? $0 : nil }
             ?? codecPreset.defaultContainer
         self.format = resolvedFormat
-        self.colorTransform = colorTransform
-        self.customLUTURL = customLUTURL
+        self.grading = grading
         self.qualityRF = qualityRF
         self.maxResolution = maxResolution
         self.outputDir = outputDir
@@ -433,6 +430,7 @@ public final class TranscodeRunner {
     public func transcode(
         sourceURL: URL,
         options: TranscodeOptions,
+        lutLibrary: LUTLibrary = .shared,
         progress: ((TranscodeProgress) -> Void)? = nil
     ) throws -> URL {
         let fm = FileManager.default
@@ -457,7 +455,7 @@ public final class TranscodeRunner {
         try? fm.removeItem(at: partialURL)
 
         let useNativeOnly = options.codecPreset.isProRes ||
-            (options.colorTransform != .keepOriginal && options.codecPreset.supportsNativeColorPass && effectiveContainer != .mkv)
+            (options.grading.isActive && options.codecPreset.supportsNativeColorPass && effectiveContainer != .mkv)
 
         if useNativeOnly {
             try proResTranscoder.transcode(
@@ -465,14 +463,14 @@ public final class TranscodeRunner {
                 outputPartialURL: partialURL,
                 codecPreset: options.codecPreset,
                 container: effectiveContainer,
-                colorTransform: options.colorTransform,
-                customLUTURL: options.customLUTURL,
+                grading: options.grading,
+                lutLibrary: lutLibrary,
                 maxResolution: options.maxResolution,
                 qualityRF: options.qualityRF,
                 progress: progress
             )
-        } else if options.colorTransform != .keepOriginal {
-            // 2-stage pipeline: Color Transform + Resizing into temporary ProRes 422 HQ -> HandBrakeCLI target codec
+        } else if options.grading.isActive {
+            // 2-stage pipeline: Color Space Transform + LUT + Resizing into temporary ProRes 422 HQ -> HandBrakeCLI target codec
             let intermediateURL = options.outputDir.appendingPathComponent(".color-stage-\(UUID().uuidString).mov")
             defer { try? fm.removeItem(at: intermediateURL) }
 
@@ -481,8 +479,8 @@ public final class TranscodeRunner {
                 outputPartialURL: intermediateURL,
                 codecPreset: .prores422HQ,
                 container: .mov,
-                colorTransform: options.colorTransform,
-                customLUTURL: options.customLUTURL,
+                grading: options.grading,
+                lutLibrary: lutLibrary,
                 maxResolution: options.maxResolution,
                 qualityRF: 18,
                 progress: { p in
@@ -523,11 +521,11 @@ public final class TranscodeRunner {
 
     private func makeFilenameTag(options: TranscodeOptions) -> String {
         let cleanCodec = options.codecPreset.rawValue.replacingOccurrences(of: "_", with: "-")
-        if options.colorTransform == .keepOriginal {
+        let colorTag = options.grading.filenameTag
+        if colorTag.isEmpty {
             return cleanCodec
         }
-        let cleanColor = options.colorTransform.rawValue.replacingOccurrences(of: "_", with: "-")
-        return "\(cleanCodec)_\(cleanColor)"
+        return "\(cleanCodec)_\(colorTag)"
     }
 
     private func runHandBrakeCLI(

@@ -29,8 +29,8 @@ public final class ProResLogTranscoder {
         outputPartialURL: URL,
         codecPreset: TranscodeCodecPreset,
         container: TranscodeContainer,
-        colorTransform: ColorSpaceTransform,
-        customLUTURL: URL?,
+        grading: ColorGradingConfig,
+        lutLibrary: LUTLibrary = .shared,
         maxResolution: TranscodeResolutionCap,
         qualityRF: Int,
         progress: ((TranscodeProgress) -> Void)? = nil
@@ -39,8 +39,7 @@ public final class ProResLogTranscoder {
         cancelled = false
         lock.unlock()
 
-        let cubeData = try ColorPipeline.cubeData(for: colorTransform, customLUTURL: customLUTURL)
-        let colorFilter = cubeData.flatMap { ColorPipeline.makeColorCubeFilter(cube: $0) }
+        let colorFilters = try ColorPipeline.makeFilters(grading: grading, lutLibrary: lutLibrary)
 
         let asset = AVURLAsset(url: sourceURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let sem = DispatchSemaphore(value: 0)
@@ -177,13 +176,20 @@ public final class ProResLogTranscoder {
         }
 
         // Tag output color properties appropriately
-        if colorTransform.targetsRec709 {
+        let outSpace = grading.effectiveOutputSpace
+        if !grading.isActive || outSpace == .rec709 {
             videoSettings[AVVideoColorPropertiesKey] = [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
             ]
-        } else if colorTransform.targetsLog3G10 {
+        } else if outSpace == .displayP3 {
+            videoSettings[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_P3_D65,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        } else {
             videoSettings[AVVideoColorPropertiesKey] = [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
@@ -294,11 +300,8 @@ public final class ProResLogTranscoder {
                     ciImg = ciImg.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
                         .cropped(to: CGRect(origin: .zero, size: targetSize))
                 }
-                if let filter = colorFilter {
-                    filter.setValue(ciImg, forKey: kCIInputImageKey)
-                    if let filtered = filter.outputImage {
-                        ciImg = filtered.cropped(to: CGRect(origin: .zero, size: targetSize))
-                    }
+                if !colorFilters.isEmpty {
+                    ciImg = ColorPipeline.apply(filters: colorFilters, to: ciImg)
                 }
 
                 guard let pool = adaptor.pixelBufferPool else {

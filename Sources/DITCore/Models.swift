@@ -130,6 +130,14 @@ public struct SourceFile: Codable, Hashable, Sendable {
         return ext == "MP4" || ext == "MOV" || ext == "MXF" || ext == "MTS" || ext == "M4V"
     }
 
+    public var isJPGPhotoAsset: Bool {
+        !isSidecar && category == .jpg
+    }
+
+    public var isRAWPhotoAsset: Bool {
+        !isSidecar && category == .raw
+    }
+
     public init(
         relPath: String,
         fileName: String,
@@ -256,6 +264,18 @@ public struct ScanResult: Codable, Sendable {
 
     public var nonLiveVideoFilesCount: Int {
         files.filter { $0.isVideoAsset && $0.category != .livephoto }.count
+    }
+
+    public var jpgPhotoFilesCount: Int {
+        files.filter { $0.isJPGPhotoAsset }.count
+    }
+
+    public var rawPhotoFilesCount: Int {
+        files.filter { $0.isRAWPhotoAsset }.count
+    }
+
+    public var totalPhotoFilesCount: Int {
+        jpgPhotoFilesCount + rawPhotoFilesCount
     }
 
     public var summaryText: String {

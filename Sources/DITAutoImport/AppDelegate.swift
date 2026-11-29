@@ -12,8 +12,29 @@ private struct QueuedJob {
     let resumingJournal: JobJournal?
     let autoTranscode: Bool
     let transcodeCodec: TranscodeCodecPreset
-    let transcodeColor: ColorSpaceTransform
+    let videoGrading: ColorGradingConfig
     let skipLiveClips: Bool
+    let autoPhotoLUT: Bool
+    let photoGrading: ColorGradingConfig
+    let photoStrategy: PhotoLUTTargetStrategy
+    let photoExportFormat: PhotoExportFormat
+
+    static func resumeOnly(scan: ScanResult, note: String, destRoot: URL, journal: JobJournal) -> QueuedJob {
+        QueuedJob(
+            scan: scan,
+            note: note,
+            destRoot: destRoot,
+            resumingJournal: journal,
+            autoTranscode: false,
+            transcodeCodec: .prores422HQ,
+            videoGrading: ColorGradingConfig(),
+            skipLiveClips: true,
+            autoPhotoLUT: false,
+            photoGrading: ColorGradingConfig(),
+            photoStrategy: .jpgOnly,
+            photoExportFormat: .jpegHigh
+        )
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -26,7 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let scanQueue = DispatchQueue(label: "io.github.ditautoimport.scan", qos: .userInitiated, attributes: .concurrent)
     private let jobQueue = DispatchQueue(label: "io.github.ditautoimport.jobs", qos: .userInitiated)
     private let transcodeQueue = DispatchQueue(label: "io.github.ditautoimport.transcode", qos: .userInitiated)
+    private let photoLUTQueue = DispatchQueue(label: "io.github.ditautoimport.photolut", qos: .userInitiated)
     private let transcodeRunner = TranscodeRunner()
+
+    private let photoCancelLock = NSLock()
+    private var photoBatchCancelled = false
 
     private var pendingAutoPromptPaths: Set<String> = []
     private var debounceWorkItem: DispatchWorkItem?
@@ -69,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
         state.handBrakeVersion = HandBrakeLocator.engineVersion()
         state.resumableJobs = JournalStore.listInterruptedJobs()
+        state.availableLUTs = LUTLibrary.shared.allLUTs()
 
         // Tab 1 callbacks
         state.onStartImport = { [weak self] scans, note, destURL in
@@ -117,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.onClearTranscodeItems = { [weak self] in
             self?.appState.transcodeItems.removeAll()
             self?.appState.transcodeOverallProgress = 0
-            self?.appState.transcodeOverallText = "支持 Apple ProRes 全系 · RED Log3G10 色彩流 · HandBrake 编码"
+            self?.appState.transcodeOverallText = "支持 Apple ProRes 全系 · 全厂商 Log 色彩空间 · LUT 串联"
             self?.appState.transcodeFPS = nil
             self?.appState.transcodeETA = nil
         }
@@ -129,14 +155,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             NSWorkspace.shared.open(dir)
         }
-        state.onPickCustomLUT = { [weak self] in
-            self?.pickCustomCubeLUT()
-        }
         state.onStartTranscode = { [weak self] in
             self?.startTranscodeBatch()
         }
         state.onCancelTranscode = { [weak self] in
             self?.cancelTranscodeBatch()
+        }
+
+        // Tab 3 & LUT Library callbacks
+        state.onImportCubeLUT = { [weak self] assignTarget in
+            self?.importCubeLUT(assignTarget: assignTarget)
+        }
+        state.onDeleteCustomLUT = { [weak self] lutID in
+            self?.deleteCustomLUT(id: lutID)
+        }
+        state.onAddPhotoLUTFiles = { [weak self] in
+            self?.pickPhotoLUTFiles()
+        }
+        state.onAddPhotoLUTFolder = { [weak self] in
+            self?.pickPhotoLUTFolder()
+        }
+        state.onDropPhotoLUTURLs = { [weak self] urls in
+            self?.enqueuePhotoLUTURLs(urls)
+        }
+        state.onRemovePhotoLUTItem = { [weak self] id in
+            self?.appState.photoLUTItems.removeAll { $0.id == id }
+        }
+        state.onClearPhotoLUTItems = { [weak self] in
+            self?.appState.photoLUTItems.removeAll()
+            self?.appState.photoLUTProgress = 0
+            self?.appState.photoLUTStatusText = "添加 JPG / HEIC / RAW 照片后即可套用 LUT 无损导出"
+        }
+        state.onPickPhotoLUTOutputDir = { [weak self] in
+            self?.pickPhotoLUTOutputDir()
+        }
+        state.onOpenPhotoLUTOutputDir = { [weak self] in
+            guard let dir = self?.appState.photoLUTOutputDir else { return }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+        state.onPickPreviewPhoto = { [weak self] in
+            self?.pickPreviewSamplePhoto()
+        }
+        state.onStartPhotoLUTBatch = { [weak self] in
+            self?.startPhotoLUTBatch()
+        }
+        state.onCancelPhotoLUTBatch = { [weak self] in
+            self?.cancelPhotoLUTBatch()
         }
 
         self.appState = state
@@ -258,16 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if let interrupted = JournalStore.findInterruptedJob(volumeUUID: scan.volumeUUID, fingerprint: scan.fingerprint) {
                     let destURL = URL(fileURLWithPath: interrupted.destRoot, isDirectory: true)
                     Notifier.send(title: "开始导入（断点续传）", body: "\(scan.volumeName) · 备注：\(interrupted.note)")
-                    self.enqueueJob(QueuedJob(
-                        scan: scan,
-                        note: interrupted.note,
-                        destRoot: destURL,
-                        resumingJournal: interrupted,
-                        autoTranscode: false,
-                        transcodeCodec: .prores422HQ,
-                        transcodeColor: .keepOriginal,
-                        skipLiveClips: true
-                    ))
+                    self.enqueueJob(.resumeOnly(scan: scan, note: interrupted.note, destRoot: destURL, journal: interrupted))
                     return
                 }
 
@@ -331,6 +387,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 state.selectedScanPaths = validPaths
             }
             state.unrecognizedDevices = unknown
+            if let first = scans.first, !state.importVideoGrading.enableCST {
+                state.importVideoGrading.inputSpace = ColorSpaceProfile.recommendedInput(for: first.vendor, modelToken: first.detectedModelToken)
+            }
             if !scans.isEmpty && !state.isJobRunning {
                 state.statusMessage = "已就绪：请输入出行备注并点击“开始安全导入”"
             } else if scans.isEmpty && !state.isJobRunning {
@@ -345,16 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             $0.volumeUUID == journal.volumeUUID && $0.fingerprint == journal.fingerprint
         }) {
             let destURL = URL(fileURLWithPath: journal.destRoot, isDirectory: true)
-            enqueueJob(QueuedJob(
-                scan: mountedScan,
-                note: journal.note,
-                destRoot: destURL,
-                resumingJournal: journal,
-                autoTranscode: false,
-                transcodeCodec: .prores422HQ,
-                transcodeColor: .keepOriginal,
-                skipLiveClips: true
-            ))
+            enqueueJob(.resumeOnly(scan: mountedScan, note: journal.note, destRoot: destURL, journal: journal))
             return
         }
 
@@ -362,16 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let url = URL(fileURLWithPath: srcPath, isDirectory: true)
             let scan = Scanner.scan(root: url, deviceHint: journal.device, volumeUUIDOverride: journal.volumeUUID, aliasStore: .shared)
             let destURL = URL(fileURLWithPath: journal.destRoot, isDirectory: true)
-            enqueueJob(QueuedJob(
-                scan: scan,
-                note: journal.note,
-                destRoot: destURL,
-                resumingJournal: journal,
-                autoTranscode: false,
-                transcodeCodec: .prores422HQ,
-                transcodeColor: .keepOriginal,
-                skipLiveClips: true
-            ))
+            enqueueJob(.resumeOnly(scan: scan, note: journal.note, destRoot: destURL, journal: journal))
             return
         }
 
@@ -442,7 +483,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // MARK: - Transcode Actions (Tab 2)
+    // MARK: - LUT Library Actions
+
+    @MainActor
+    private func importCubeLUT(assignTarget: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let cubeType = UTType(filenameExtension: "cube") {
+            panel.allowedContentTypes = [cubeType]
+        }
+        panel.prompt = "导入 .cube 3D LUT"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let item = try LUTLibrary.shared.importCubeFile(from: url)
+            appState.refreshAvailableLUTs()
+            switch assignTarget {
+            case "transcode":
+                appState.transcodeOptions.grading.lutID = item.id
+            case "importPhoto":
+                appState.importPhotoGrading.lutID = item.id
+            case "importVideo":
+                appState.importVideoGrading.lutID = item.id
+            default:
+                appState.photoLUTGrading.lutID = item.id
+            }
+            appState.bannerNotice = nil
+        } catch {
+            appState.bannerNotice = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func deleteCustomLUT(id: String) {
+        try? LUTLibrary.shared.deleteCustomLUT(id: id)
+        appState.refreshAvailableLUTs()
+        if appState.photoLUTGrading.lutID == id {
+            appState.photoLUTGrading.lutID = LUTLibrary.defaultBuiltInID
+        }
+        if appState.transcodeOptions.grading.lutID == id {
+            appState.transcodeOptions.grading.lutID = nil
+        }
+        if appState.importPhotoGrading.lutID == id {
+            appState.importPhotoGrading.lutID = LUTLibrary.defaultBuiltInID
+        }
+        if appState.importVideoGrading.lutID == id {
+            appState.importVideoGrading.lutID = nil
+        }
+    }
+
+    // MARK: - Tab 2 Transcode Actions
 
     @MainActor
     private func pickTranscodeFiles() {
@@ -466,22 +558,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.prompt = "扫描文件夹内视频"
         if panel.runModal() == .OK {
             enqueueTranscodeURLs(panel.urls)
-        }
-    }
-
-    @MainActor
-    private func pickCustomCubeLUT() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if let cubeType = UTType(filenameExtension: "cube") {
-            panel.allowedContentTypes = [cubeType]
-        }
-        panel.prompt = "选择 .cube 3D LUT"
-        if panel.runModal() == .OK, let url = panel.url {
-            appState.transcodeOptions.colorTransform = .customCubeLUT
-            appState.transcodeOptions.customLUTURL = url
         }
     }
 
@@ -617,7 +693,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             HistoryStore.shared.append(TaskHistoryEntry(
                 timestamp: Date(),
                 deviceName: options.codecPreset.shortBadge,
-                note: options.colorTransform.shortBadge,
+                note: options.grading.shortBadge,
                 resultText: summary,
                 status: failCount == 0 ? .done : .failed
             ))
@@ -639,6 +715,205 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appState.transcodeOverallText = "正在停止转码…"
     }
 
+    // MARK: - Tab 3 LUT Studio Actions
+
+    @MainActor
+    private func pickPhotoLUTFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.image, .jpeg, .heic, .png, .tiff, .rawImage]
+        panel.prompt = "添加到照片套色队列"
+        if panel.runModal() == .OK {
+            enqueuePhotoLUTURLs(panel.urls)
+        }
+    }
+
+    @MainActor
+    private func pickPhotoLUTFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "扫描目录内照片"
+        if panel.runModal() == .OK {
+            enqueuePhotoLUTURLs(panel.urls)
+        }
+    }
+
+    @MainActor
+    private func pickPreviewSamplePhoto() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image, .jpeg, .heic, .png, .tiff, .rawImage]
+        panel.prompt = "选择预览样片"
+        if panel.runModal() == .OK, let url = panel.url {
+            appState.previewPhotoURL = url
+        }
+    }
+
+    @MainActor
+    private func enqueuePhotoLUTURLs(_ urls: [URL]) {
+        let fm = FileManager.default
+        var existingPaths = Set(appState.photoLUTItems.map(\.sourceURL.path))
+        var added: [PhotoLUTQueueItem] = []
+
+        func collectPhoto(_ fileURL: URL) {
+            if DeviceIdentifier.isHiddenName(fileURL.lastPathComponent) { return }
+            guard PhotoLUTProcessor.isSupportedPhoto(fileURL) else { return }
+            guard !existingPaths.contains(fileURL.path) else { return }
+            existingPaths.insert(fileURL.path)
+            let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            added.append(PhotoLUTQueueItem(sourceURL: fileURL, fileSizeBytes: size))
+        }
+
+        for url in urls {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                if let e = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+                    for case let child as URL in e {
+                        let vals = try? child.resourceValues(forKeys: [.isRegularFileKey])
+                        if vals?.isRegularFile == true {
+                            collectPhoto(child)
+                        }
+                    }
+                }
+            } else {
+                collectPhoto(url)
+            }
+        }
+
+        if !added.isEmpty {
+            let sorted = added.sorted { $0.fileName < $1.fileName }
+            appState.photoLUTItems.append(contentsOf: sorted)
+            if appState.previewPhotoURL == nil {
+                appState.previewPhotoURL = sorted.first?.sourceURL
+            }
+            appState.photoLUTStatusText = "已就绪：共 \(appState.photoLUTItems.count) 张照片待导出"
+        }
+    }
+
+    @MainActor
+    private func pickPhotoLUTOutputDir() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = appState.photoLUTOutputDir
+        panel.prompt = "选择照片 LUT 导出目录"
+        if panel.runModal() == .OK, let url = panel.url {
+            appState.photoLUTOutputDir = url
+        }
+    }
+
+    @MainActor
+    private func startPhotoLUTBatch() {
+        let strategy = appState.photoLUTStrategy
+        let targetIndices = appState.photoLUTItems.indices.filter { idx in
+            let item = appState.photoLUTItems[idx]
+            let s = item.status
+            return (s == .pending || s == .failed || s == .cancelled) && PhotoLUTProcessor.matches(url: item.sourceURL, strategy: strategy)
+        }
+        guard !targetIndices.isEmpty else { return }
+
+        let options = PhotoLUTOptions(
+            grading: appState.photoLUTGrading,
+            strategy: strategy,
+            exportFormat: appState.photoLUTExportFormat,
+            outputDir: appState.photoLUTOutputDir
+        )
+        let snapshot = targetIndices.map { (idx: $0, item: appState.photoLUTItems[$0]) }
+
+        photoCancelLock.lock()
+        photoBatchCancelled = false
+        photoCancelLock.unlock()
+
+        appState.isProcessingPhotos = true
+        appState.photoLUTProgress = 0
+        appState.photoLUTStatusText = "正在启动 GPU 照片调色队列…"
+
+        photoLUTQueue.async { [weak self] in
+            guard let self = self else { return }
+            var doneCount = 0
+            var failCount = 0
+            let total = snapshot.count
+
+            for (pos, pair) in snapshot.enumerated() {
+                self.photoCancelLock.lock()
+                let cancelled = self.photoBatchCancelled
+                self.photoCancelLock.unlock()
+                if cancelled {
+                    Task { @MainActor in
+                        if pair.idx < self.appState.photoLUTItems.count {
+                            self.appState.photoLUTItems[pair.idx].status = .cancelled
+                        }
+                        self.appState.isProcessingPhotos = false
+                        self.appState.photoLUTStatusText = "已停止照片导出（已完成 \(doneCount)/\(total)）"
+                    }
+                    return
+                }
+
+                Task { @MainActor in
+                    if pair.idx < self.appState.photoLUTItems.count {
+                        self.appState.photoLUTItems[pair.idx].status = .running
+                        self.appState.photoLUTStatusText = "[\(pos + 1)/\(total)] 正在套色 \(pair.item.fileName)..."
+                    }
+                }
+
+                do {
+                    let outURL = try PhotoLUTProcessor.processPhoto(sourceURL: pair.item.sourceURL, options: options)
+                    doneCount += 1
+                    Task { @MainActor in
+                        if pair.idx < self.appState.photoLUTItems.count {
+                            self.appState.photoLUTItems[pair.idx].status = .done
+                            self.appState.photoLUTItems[pair.idx].outputPath = outURL.path
+                        }
+                        self.appState.photoLUTProgress = Double(pos + 1) / Double(total)
+                    }
+                } catch {
+                    failCount += 1
+                    Task { @MainActor in
+                        if pair.idx < self.appState.photoLUTItems.count {
+                            self.appState.photoLUTItems[pair.idx].status = .failed
+                            self.appState.photoLUTItems[pair.idx].errorMessage = error.localizedDescription
+                        }
+                        self.appState.photoLUTProgress = Double(pos + 1) / Double(total)
+                    }
+                }
+            }
+
+            let summary = "照片套色完成：成功 \(doneCount) 张" + (failCount > 0 ? "，失败 \(failCount) 张" : "")
+            HistoryStore.shared.append(TaskHistoryEntry(
+                timestamp: Date(),
+                deviceName: "LUT 照片调色",
+                note: LUTLibrary.shared.lutName(for: options.grading.lutID),
+                resultText: summary,
+                status: failCount == 0 ? .done : .failed
+            ))
+            Notifier.send(title: "照片 LUT 导出完成", body: summary)
+
+            Task { @MainActor in
+                self.appState.isProcessingPhotos = false
+                self.appState.photoLUTStatusText = summary
+                self.appState.history = HistoryStore.shared.recent()
+            }
+        }
+    }
+
+    @MainActor
+    private func cancelPhotoLUTBatch() {
+        photoCancelLock.lock()
+        photoBatchCancelled = true
+        photoCancelLock.unlock()
+        appState.photoLUTStatusText = "正在停止照片套色导出…"
+    }
+
     // MARK: - DIT Import Queue (Tab 1)
 
     @MainActor
@@ -650,8 +925,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let autoTC = appState.autoTranscodeOnImport
         let tcCodec = appState.importTranscodeCodec
-        let tcColor = appState.importTranscodeColor
+        let videoGrading = appState.importVideoGrading
         let skipLive = appState.skipLiveClipsWhenTranscodingImport
+
+        let autoPhoto = appState.autoPhotoLUTOnImport
+        let photoGrading = appState.importPhotoGrading
+        let photoStrategy = appState.importPhotoLUTStrategy
+        let photoFormat = appState.importPhotoExportFormat
 
         for scan in scans {
             enqueueJob(QueuedJob(
@@ -661,8 +941,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 resumingJournal: nil,
                 autoTranscode: autoTC,
                 transcodeCodec: tcCodec,
-                transcodeColor: tcColor,
-                skipLiveClips: skipLive
+                videoGrading: videoGrading,
+                skipLiveClips: skipLive,
+                autoPhotoLUT: autoPhoto,
+                photoGrading: photoGrading,
+                photoStrategy: photoStrategy,
+                photoExportFormat: photoFormat
             ))
         }
     }
@@ -735,6 +1019,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         var transcodeDoneCount = 0
         var transcodeFailCount = 0
+        var photoLUTDoneCount = 0
+        var photoLUTFailCount = 0
 
         if outcome.status == .done && job.autoTranscode {
             let videos = collectCommittedVideos(
@@ -755,7 +1041,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     let tcOpts = TranscodeOptions(
                         codecPreset: job.transcodeCodec,
                         format: job.transcodeCodec.defaultContainer,
-                        colorTransform: job.transcodeColor,
+                        grading: job.videoGrading,
                         outputDir: item.outputDir
                     )
                     do {
@@ -763,6 +1049,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         transcodeDoneCount += 1
                     } catch {
                         transcodeFailCount += 1
+                    }
+                }
+            }
+        }
+
+        if outcome.status == .done && job.autoPhotoLUT && job.photoGrading.isActive {
+            let photos = collectCommittedPhotos(in: outcome.committedFolders, strategy: job.photoStrategy)
+            if !photos.isEmpty {
+                let totalPhotos = photos.count
+                for (i, item) in photos.enumerated() {
+                    let msg = "已归档，正在照片套 LUT [\(i + 1)/\(totalPhotos)] \(item.fileURL.lastPathComponent)"
+                    DispatchQueue.main.async {
+                        self.activeProgressDetail = msg
+                        Task { @MainActor in
+                            self.appState?.statusMessage = msg
+                        }
+                    }
+                    let pOpts = PhotoLUTOptions(
+                        grading: job.photoGrading,
+                        strategy: job.photoStrategy,
+                        exportFormat: job.photoExportFormat,
+                        outputDir: item.outputDir
+                    )
+                    do {
+                        _ = try PhotoLUTProcessor.processPhoto(sourceURL: item.fileURL, options: pOpts)
+                        photoLUTDoneCount += 1
+                    } catch {
+                        photoLUTFailCount += 1
                     }
                 }
             }
@@ -782,8 +1096,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     resultText += ", \(transcodeFailCount)失败"
                 }
             }
+            if photoLUTDoneCount > 0 || photoLUTFailCount > 0 {
+                resultText += " + 照片LUT \(photoLUTDoneCount)张"
+                if photoLUTFailCount > 0 {
+                    resultText += ", \(photoLUTFailCount)失败"
+                }
+            }
             Notifier.send(
-                title: transcodeDoneCount > 0 ? "导卡与转码完成" : "导入完成",
+                title: (transcodeDoneCount > 0 || photoLUTDoneCount > 0) ? "导卡与后期导出完成" : "导入完成",
                 body: "\(job.scan.volumeName) · \(resultText)"
             )
         case .interrupted:
@@ -846,6 +1166,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard vals?.isRegularFile == true else { continue }
                 let ext = url.pathExtension.uppercased()
                 if targetExts.contains(ext) {
+                    list.append((url, outDir))
+                }
+            }
+        }
+        return list
+    }
+
+    private func collectCommittedPhotos(
+        in committedFolders: [URL],
+        strategy: PhotoLUTTargetStrategy
+    ) -> [(fileURL: URL, outputDir: URL)] {
+        let fm = FileManager.default
+        var list: [(URL, URL)] = []
+
+        for folder in committedFolders {
+            let name = folder.lastPathComponent
+            let isPhotoFolder = name.contains("-\(DITConfig.tokenJPG)-") || name.contains("-\(DITConfig.tokenRAW)-")
+            guard isPhotoFolder else { continue }
+
+            guard let items = try? fm.contentsOfDirectory(
+                at: folder,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            let outDir = folder.appendingPathComponent("lut", isDirectory: true)
+            for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let vals = try? url.resourceValues(forKeys: [.isRegularFileKey])
+                guard vals?.isRegularFile == true else { continue }
+                if PhotoLUTProcessor.matches(url: url, strategy: strategy) {
                     list.append((url, outDir))
                 }
             }

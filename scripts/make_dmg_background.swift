@@ -82,7 +82,7 @@ let titleAttr: [NSAttributedString.Key: Any] = [
     .font: NSFont.systemFont(ofSize: 22, weight: .semibold),
     .foregroundColor: NSColor(red: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
 ]
-let titleStr = "DIT Auto Import  v1.2.0"
+let titleStr = "DIT Auto Import  v1.3.0"
 let titleSize = (titleStr as NSString).size(withAttributes: titleAttr)
 (titleStr as NSString).draw(
     at: CGPoint(x: (CGFloat(width) - titleSize.width) / 2.0, y: CGFloat(height) - 58),

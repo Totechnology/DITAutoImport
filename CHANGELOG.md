@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.0] - 2026-11-29
+### Added
+- **Multi-Vendor Color Space Transform (CST)**: Decoupled Input × Output CST supporting Sony (`S-Log3.Cine`, `S-Log3`, `S-Log2`), DJI (`D-Log M`, `D-Log`), Canon (`C-Log3`, `C-Log2`, `C-Log`), Fujifilm (`F-Log2`, `F-Log`), Panasonic (`V-Log`), `RED Log3G10`, `ARRI LogC3 / LogC4`, `Apple Log`, `Nikon N-Log`, `BMD Film Gen 5`, `DaVinci Wide Gamut`, and `ACEScct`. Output defaults cleanly to `Rec.709` and unlocks full intermediate/cross-vendor spaces when **「进阶」** is checked.
+- **Unified `.cube` LUT Library & 3rd Tab (`LUT 调色`)**: Added 4 built-in creative LUTs + persistent `.cube` import/delete + `0%–100%` intensity blending, live GPU before/after comparison preview, and standalone batch photo grading.
+- **Non-Destructive Photo LUT Export (`导卡` + Standalone)**: Preserves EXIF/TIFF/GPS metadata and writes graded photos into a `/lut` subfolder (leaving originals untouched), supporting JPG/HEIC and macOS native `CIRAWFilter` RAW decoding with 3 selectable strategies (`仅 JPG` / `仅解 RAW` / `JPG 与 RAW 同时处理`).
+
 ## [1.2.0] - 2026-11-26
 ### Added
 - **Universal macOS Installer (`.dmg`)**: Added reproducible `scripts/build-dmg.sh` and `scripts/fetch-handbrake-cli.sh` producing a Universal (`arm64 + x86_64`) `.dmg` image with drag-to-Applications layout and SHA-256 verification.

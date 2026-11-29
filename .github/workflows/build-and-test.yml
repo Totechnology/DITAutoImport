@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: macos-latest
+    runs-on: macos-14
 
     steps:
       - name: Checkout repository
@@ -29,7 +29,7 @@ jobs:
           plutil -lint build/DITAutoImport.app/Contents/Info.plist
           codesign -v build/DITAutoImport.app
           lipo -info build/DITAutoImport.app/Contents/MacOS/DITAutoImport
-          (cd build && shasum -a 256 -c *.dmg.sha256)
+          shasum -a 256 -c build/*.dmg.sha256
 
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4

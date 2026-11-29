@@ -1,89 +1,279 @@
 import Foundation
 import CoreImage
+import CoreGraphics
 
-public enum ColorSpaceTransform: String, CaseIterable, Codable, Identifiable, Sendable {
-    case keepOriginal = "keep_original"
-    case rec709ToLog3G10 = "rec709_to_log3g10"
-    case slog3ToLog3G10 = "slog3_to_log3g10"
-    case dlogToLog3G10 = "dlog_to_log3g10"
-    case clog3ToLog3G10 = "clog3_to_log3g10"
-    case flog2ToLog3G10 = "flog2_to_log3g10"
-    case vlogToLog3G10 = "vlog_to_log3g10"
-    case log3G10ToRec709 = "log3g10_to_rec709"
-    case slog3ToRec709 = "slog3_to_rec709"
-    case dlogToRec709 = "dlog_to_rec709"
-    case clog3ToRec709 = "clog3_to_rec709"
-    case flog2ToRec709 = "flog2_to_rec709"
-    case vlogToRec709 = "vlog_to_rec709"
-    case customCubeLUT = "custom_cube_lut"
+public enum ColorSpaceVendorGroup: String, CaseIterable, Codable, Identifiable, Sendable {
+    case standard
+    case sony
+    case dji
+    case canon
+    case fujifilm
+    case panasonic
+    case cinema
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .keepOriginal: return "保持原片色彩 (原生透传)"
-        case .rec709ToLog3G10: return "Rec.709 → RED Log3G10 / RWG"
-        case .slog3ToLog3G10: return "Sony S-Log3 → RED Log3G10 / RWG"
-        case .dlogToLog3G10: return "DJI D-Log → RED Log3G10 / RWG"
-        case .clog3ToLog3G10: return "Canon C-Log3 → RED Log3G10 / RWG"
-        case .flog2ToLog3G10: return "Fujifilm F-Log2 → RED Log3G10 / RWG"
-        case .vlogToLog3G10: return "Panasonic V-Log → RED Log3G10 / RWG"
-        case .log3G10ToRec709: return "RED Log3G10 / RWG → Rec.709 还原"
-        case .slog3ToRec709: return "Sony S-Log3 → Rec.709 还原"
-        case .dlogToRec709: return "DJI D-Log → Rec.709 还原"
-        case .clog3ToRec709: return "Canon C-Log3 → Rec.709 还原"
-        case .flog2ToRec709: return "Fujifilm F-Log2 → Rec.709 还原"
-        case .vlogToRec709: return "Panasonic V-Log → Rec.709 还原"
-        case .customCubeLUT: return "加载自定义 .cube 3D LUT"
+        case .standard: return "基础 / 标准"
+        case .sony: return "Sony 索尼"
+        case .dji: return "DJI 大疆"
+        case .canon: return "Canon 佳能"
+        case .fujifilm: return "Fujifilm 富士"
+        case .panasonic: return "Panasonic 松下"
+        case .cinema: return "电影机与工作空间"
+        }
+    }
+}
+
+public enum ColorSpaceProfile: String, CaseIterable, Codable, Identifiable, Sendable {
+    // Standard
+    case rec709 = "rec709"
+    case displayP3 = "display_p3"
+    case linear = "linear"
+
+    // Sony
+    case sonySLog3Cine = "sony_slog3_cine"
+    case sonySLog3 = "sony_slog3"
+    case sonySLog2 = "sony_slog2"
+
+    // DJI
+    case djiDLogM = "dji_dlog_m"
+    case djiDLog = "dji_dlog"
+
+    // Canon
+    case canonCLog3 = "canon_clog3"
+    case canonCLog2 = "canon_clog2"
+    case canonCLog = "canon_clog"
+
+    // Fujifilm
+    case fujiFLog2 = "fuji_flog2"
+    case fujiFLog = "fuji_flog"
+
+    // Panasonic
+    case panasonicVLog = "panasonic_vlog"
+
+    // Cinema & Mobile / Working Spaces
+    case redLog3G10 = "red_log3g10"
+    case davinciIntermediate = "davinci_intermediate"
+    case arriLogC3 = "arri_logc3"
+    case arriLogC4 = "arri_logc4"
+    case acesCCT = "aces_cct"
+    case appleLog = "apple_log"
+    case nikonNLog = "nikon_nlog"
+    case bmdFilmGen5 = "bmd_film_gen5"
+
+    public var id: String { rawValue }
+
+    public var vendorGroup: ColorSpaceVendorGroup {
+        switch self {
+        case .rec709, .displayP3, .linear: return .standard
+        case .sonySLog3Cine, .sonySLog3, .sonySLog2: return .sony
+        case .djiDLogM, .djiDLog: return .dji
+        case .canonCLog3, .canonCLog2, .canonCLog: return .canon
+        case .fujiFLog2, .fujiFLog: return .fujifilm
+        case .panasonicVLog: return .panasonic
+        case .redLog3G10, .davinciIntermediate, .arriLogC3, .arriLogC4, .acesCCT, .appleLog, .nikonNLog, .bmdFilmGen5:
+            return .cinema
+        }
+    }
+
+    public var isLogSpace: Bool {
+        switch self {
+        case .rec709, .displayP3, .linear: return false
+        default: return true
+        }
+    }
+
+    public var isDisplayReferred: Bool {
+        self == .rec709 || self == .displayP3
+    }
+
+    public var displayName: String {
+        switch self {
+        case .rec709: return "Rec.709 (标准监看)"
+        case .displayP3: return "Display P3 (Apple 广色域)"
+        case .linear: return "Linear Rec.709 (线性光)"
+        case .sonySLog3Cine: return "Sony S-Log3 / S-Gamut3.Cine"
+        case .sonySLog3: return "Sony S-Log3 / S-Gamut3"
+        case .sonySLog2: return "Sony S-Log2 / S-Gamut"
+        case .djiDLogM: return "DJI D-Log M (Pocket 3/4 · Action)"
+        case .djiDLog: return "DJI D-Log / D-Gamut"
+        case .canonCLog3: return "Canon C-Log3 / Cinema Gamut"
+        case .canonCLog2: return "Canon C-Log2 / Cinema Gamut"
+        case .canonCLog: return "Canon C-Log / BT.709"
+        case .fujiFLog2: return "Fujifilm F-Log2 / F-Gamut"
+        case .fujiFLog: return "Fujifilm F-Log / F-Gamut"
+        case .panasonicVLog: return "Panasonic V-Log / V-Gamut"
+        case .redLog3G10: return "RED Log3G10 / REDWideGamutRGB"
+        case .davinciIntermediate: return "DaVinci Wide Gamut / Intermediate"
+        case .arriLogC3: return "ARRI LogC3 (EI800) / AWG3"
+        case .arriLogC4: return "ARRI LogC4 / AWG4"
+        case .acesCCT: return "ACEScct / AP1"
+        case .appleLog: return "Apple Log / Rec.2020"
+        case .nikonNLog: return "Nikon N-Log / Rec.2020"
+        case .bmdFilmGen5: return "Blackmagic Film Gen 5"
         }
     }
 
     public var shortBadge: String {
         switch self {
-        case .keepOriginal: return "原片色彩"
-        case .rec709ToLog3G10: return "709→Log3G10"
-        case .slog3ToLog3G10: return "SLog3→Log3G10"
-        case .dlogToLog3G10: return "DLog→Log3G10"
-        case .clog3ToLog3G10: return "CLog3→Log3G10"
-        case .flog2ToLog3G10: return "FLog2→Log3G10"
-        case .vlogToLog3G10: return "VLog→Log3G10"
-        case .log3G10ToRec709: return "Log3G10→709"
-        case .slog3ToRec709: return "SLog3→709"
-        case .dlogToRec709: return "DLog→709"
-        case .clog3ToRec709: return "CLog3→709"
-        case .flog2ToRec709: return "FLog2→709"
-        case .vlogToRec709: return "VLog→709"
-        case .customCubeLUT: return "3D LUT"
+        case .rec709: return "Rec.709"
+        case .displayP3: return "Display P3"
+        case .linear: return "Linear"
+        case .sonySLog3Cine: return "S-Log3.Cine"
+        case .sonySLog3: return "S-Log3"
+        case .sonySLog2: return "S-Log2"
+        case .djiDLogM: return "D-Log M"
+        case .djiDLog: return "D-Log"
+        case .canonCLog3: return "C-Log3"
+        case .canonCLog2: return "C-Log2"
+        case .canonCLog: return "C-Log"
+        case .fujiFLog2: return "F-Log2"
+        case .fujiFLog: return "F-Log"
+        case .panasonicVLog: return "V-Log"
+        case .redLog3G10: return "Log3G10"
+        case .davinciIntermediate: return "DWG"
+        case .arriLogC3: return "LogC3"
+        case .arriLogC4: return "LogC4"
+        case .acesCCT: return "ACEScct"
+        case .appleLog: return "Apple Log"
+        case .nikonNLog: return "N-Log"
+        case .bmdFilmGen5: return "BMD Gen5"
         }
     }
 
-    public var targetsRec709: Bool {
-        switch self {
-        case .log3G10ToRec709, .slog3ToRec709, .dlogToRec709, .clog3ToRec709, .flog2ToRec709, .vlogToRec709:
-            return true
-        default:
-            return false
-        }
+    public static var advancedOutputProfiles: [ColorSpaceProfile] {
+        [
+            .rec709,
+            .displayP3,
+            .redLog3G10,
+            .davinciIntermediate,
+            .arriLogC3,
+            .arriLogC4,
+            .acesCCT,
+            .sonySLog3Cine,
+            .sonySLog3,
+            .djiDLogM,
+            .djiDLog,
+            .canonCLog3,
+            .canonCLog2,
+            .fujiFLog2,
+            .panasonicVLog,
+            .appleLog,
+            .nikonNLog,
+            .bmdFilmGen5,
+            .linear
+        ]
     }
 
-    public var targetsLog3G10: Bool {
-        switch self {
-        case .rec709ToLog3G10, .slog3ToLog3G10, .dlogToLog3G10, .clog3ToLog3G10, .flog2ToLog3G10, .vlogToLog3G10:
-            return true
-        default:
-            return false
+    public static func profiles(in group: ColorSpaceVendorGroup) -> [ColorSpaceProfile] {
+        allCases.filter { $0.vendorGroup == group }
+    }
+
+    public static func recommendedInput(for vendor: CameraVendor, modelToken: String? = nil) -> ColorSpaceProfile {
+        switch vendor {
+        case .sony: return .sonySLog3Cine
+        case .dji:
+            let m = (modelToken ?? "").uppercased()
+            if m.contains("POCKET") || m.contains("ACTION") || m.contains("AIR3") || m.contains("MINI4") {
+                return .djiDLogM
+            }
+            return .djiDLog
+        case .canon: return .canonCLog3
+        case .fujifilm: return .fujiFLog2
+        case .panasonic: return .panasonicVLog
+        case .unknown: return .rec709
         }
+    }
+}
+
+public struct ColorGradingConfig: Equatable, Codable, Sendable {
+    public var enableCST: Bool
+    public var inputSpace: ColorSpaceProfile
+    public var advancedOutputEnabled: Bool
+    public var outputSpace: ColorSpaceProfile
+    public var applyToneMapping: Bool
+    public var lutID: String?
+    public var lutIntensity: Double
+
+    public init(
+        enableCST: Bool = false,
+        inputSpace: ColorSpaceProfile = .sonySLog3Cine,
+        advancedOutputEnabled: Bool = false,
+        outputSpace: ColorSpaceProfile = .rec709,
+        applyToneMapping: Bool = true,
+        lutID: String? = nil,
+        lutIntensity: Double = 1.0
+    ) {
+        self.enableCST = enableCST
+        self.inputSpace = inputSpace
+        self.advancedOutputEnabled = advancedOutputEnabled
+        self.outputSpace = outputSpace
+        self.applyToneMapping = applyToneMapping
+        self.lutID = lutID
+        self.lutIntensity = min(1.0, max(0.0, lutIntensity))
+    }
+
+    public var effectiveOutputSpace: ColorSpaceProfile {
+        advancedOutputEnabled ? outputSpace : .rec709
+    }
+
+    public var hasActiveCST: Bool {
+        enableCST && inputSpace != effectiveOutputSpace
+    }
+
+    public var hasActiveLUT: Bool {
+        guard let id = lutID, !id.isEmpty else { return false }
+        return lutIntensity > 0.001
+    }
+
+    public var isActive: Bool {
+        hasActiveCST || hasActiveLUT
+    }
+
+    public var shortBadge: String {
+        var parts: [String] = []
+        if hasActiveCST {
+            parts.append("\(inputSpace.shortBadge)→\(effectiveOutputSpace.shortBadge)")
+        }
+        if hasActiveLUT {
+            let pct = Int((lutIntensity * 100).rounded())
+            parts.append("LUT \(pct)%")
+        }
+        return parts.isEmpty ? "原片色彩" : parts.joined(separator: " + ")
+    }
+
+    public var filenameTag: String {
+        var parts: [String] = []
+        if hasActiveCST {
+            parts.append("\(inputSpace.rawValue)-to-\(effectiveOutputSpace.rawValue)")
+        }
+        if let id = lutID, !id.isEmpty, lutIntensity > 0.001 {
+            let cleanID = id
+                .replacingOccurrences(of: "builtin_", with: "")
+                .replacingOccurrences(of: "custom_", with: "lut_")
+                .prefix(18)
+            parts.append(String(cleanID))
+        }
+        return parts.joined(separator: "_")
     }
 }
 
 public struct ColorCubeData: Sendable {
     public let dimension: Int
     public let data: Data
+
+    public init(dimension: Int, data: Data) {
+        self.dimension = dimension
+        self.data = data
+    }
 }
 
 public enum ColorPipelineError: Error, LocalizedError {
     case missingCustomLUT
     case invalidCubeLUT(String)
+    case lutNotFound(String)
 
     public var errorDescription: String? {
         switch self {
@@ -91,56 +281,113 @@ public enum ColorPipelineError: Error, LocalizedError {
             return "请选择 .cube 格式的 3D LUT 文件"
         case .invalidCubeLUT(let msg):
             return "无法解析 .cube 3D LUT：\(msg)"
+        case .lutNotFound(let id):
+            return "未找到指定 LUT (\(id))"
         }
     }
 }
 
 public enum ColorPipeline {
+    private struct CSTCacheKey: Hashable {
+        let input: ColorSpaceProfile
+        let output: ColorSpaceProfile
+        let toneMap: Bool
+    }
+
     private static let cubeCacheLock = NSLock()
-    private static var cubeCache: [ColorSpaceTransform: ColorCubeData] = [:]
+    private static var cstCubeCache: [CSTCacheKey: ColorCubeData] = [:]
 
-    // MARK: - Transfer Functions (Log / Linear Math)
+    // MARK: - Math Transfer Functions (Forward Linear->Encoded & Inverse Encoded->Linear)
 
-    /// RED Log3G10 Whitepaper: a=0.224282, b=155.975327, c=0.01, g=15.1927
-    public static func linearToLog3G10(_ linear: Double) -> Double {
-        let a = 0.224282
-        let b = 155.975327
-        let c = 0.01
-        let g = 15.1927
-        let x = linear + c
-        if x < 0.0 {
-            return x * g
+    public static func toLinear(_ v: Double, profile: ColorSpaceProfile) -> Double {
+        switch profile {
+        case .rec709: return rec709ToLinear(v)
+        case .displayP3: return srgbToLinear(v)
+        case .linear: return v
+        case .sonySLog3Cine, .sonySLog3: return slog3ToLinear(v)
+        case .sonySLog2: return slog2ToLinear(v)
+        case .djiDLogM: return dlogMToLinear(v)
+        case .djiDLog: return dlogToLinear(v)
+        case .canonCLog3: return clog3ToLinear(v)
+        case .canonCLog2: return clog2ToLinear(v)
+        case .canonCLog: return clogToLinear(v)
+        case .fujiFLog2: return flog2ToLinear(v)
+        case .fujiFLog: return flogToLinear(v)
+        case .panasonicVLog: return vlogToLinear(v)
+        case .redLog3G10: return log3G10ToLinear(v)
+        case .davinciIntermediate: return davinciIntermediateToLinear(v)
+        case .arriLogC3: return logC3ToLinear(v)
+        case .arriLogC4: return logC4ToLinear(v)
+        case .acesCCT: return acesCCTToLinear(v)
+        case .appleLog: return appleLogToLinear(v)
+        case .nikonNLog: return nlogToLinear(v)
+        case .bmdFilmGen5: return bmdGen5ToLinear(v)
         }
-        return a * log10(x * b + 1.0)
     }
 
-    public static func log3G10ToLinear(_ y: Double) -> Double {
-        let a = 0.224282
-        let b = 155.975327
-        let c = 0.01
-        let g = 15.1927
-        if y < 0.0 {
-            return (y / g) - c
+    public static func fromLinear(_ l: Double, profile: ColorSpaceProfile) -> Double {
+        switch profile {
+        case .rec709: return linearToRec709(l)
+        case .displayP3: return linearToSRGB(l)
+        case .linear: return min(1.0, max(0.0, l))
+        case .sonySLog3Cine, .sonySLog3: return linearToSLog3(l)
+        case .sonySLog2: return linearToSLog2(l)
+        case .djiDLogM: return linearToDLogM(l)
+        case .djiDLog: return linearToDLog(l)
+        case .canonCLog3: return linearToCLog3(l)
+        case .canonCLog2: return linearToCLog2(l)
+        case .canonCLog: return linearToCLog(l)
+        case .fujiFLog2: return linearToFLog2(l)
+        case .fujiFLog: return linearToFLog(l)
+        case .panasonicVLog: return linearToVLog(l)
+        case .redLog3G10: return linearToLog3G10(l)
+        case .davinciIntermediate: return linearToDaVinciIntermediate(l)
+        case .arriLogC3: return linearToLogC3(l)
+        case .arriLogC4: return linearToLogC4(l)
+        case .acesCCT: return linearToACESCCT(l)
+        case .appleLog: return linearToAppleLog(l)
+        case .nikonNLog: return linearToNLog(l)
+        case .bmdFilmGen5: return linearToBMDGen5(l)
         }
-        return ((pow(10.0, y / a) - 1.0) / b) - c
     }
 
+    // 1. ITU-R BT.709
     public static func rec709ToLinear(_ v: Double) -> Double {
         let clamped = max(0.0, v)
-        if clamped < 0.081 {
-            return clamped / 4.5
-        }
-        return pow((clamped + 0.099) / 1.099, 1.0 / 0.45)
+        return clamped < 0.081 ? clamped / 4.5 : pow((clamped + 0.099) / 1.099, 1.0 / 0.45)
     }
 
     public static func linearToRec709(_ l: Double) -> Double {
         let clamped = max(0.0, l)
-        if clamped < 0.018 {
-            return 4.5 * clamped
-        }
-        return min(1.0, 1.099 * pow(clamped, 0.45) - 0.099)
+        let res = clamped < 0.018 ? 4.5 * clamped : 1.099 * pow(clamped, 0.45) - 0.099
+        return min(1.0, max(0.0, res))
     }
 
+    // 2. sRGB / Display P3 OETF
+    public static func srgbToLinear(_ v: Double) -> Double {
+        let x = max(0.0, v)
+        return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
+    }
+
+    public static func linearToSRGB(_ l: Double) -> Double {
+        let x = max(0.0, l)
+        let res = x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055
+        return min(1.0, max(0.0, res))
+    }
+
+    // 3. RED Log3G10
+    public static func linearToLog3G10(_ linear: Double) -> Double {
+        let a = 0.224282, b = 155.975327, c = 0.01, g = 15.1927
+        let x = linear + c
+        return x < 0.0 ? x * g : a * log10(x * b + 1.0)
+    }
+
+    public static func log3G10ToLinear(_ y: Double) -> Double {
+        let a = 0.224282, b = 155.975327, c = 0.01, g = 15.1927
+        return y < 0.0 ? (y / g) - c : ((pow(10.0, y / a) - 1.0) / b) - c
+    }
+
+    // 4. Sony S-Log3 & S-Log2
     public static func slog3ToLinear(_ y: Double) -> Double {
         let x10 = y * 1023.0
         if y >= (171.2102946929 / 1023.0) {
@@ -149,6 +396,32 @@ public enum ColorPipeline {
         return (x10 - 95.0) * 0.01125000 / (171.2102946929 - 95.0)
     }
 
+    public static func linearToSLog3(_ x: Double) -> Double {
+        if x >= 0.01125000 {
+            return (420.0 + log10((x + 0.01) / (0.18 + 0.01)) * 261.5) / 1023.0
+        }
+        return ((x * (171.2102946929 - 95.0) / 0.01125000) + 95.0) / 1023.0
+    }
+
+    public static func slog2ToLinear(_ y: Double) -> Double {
+        let cut = 0.030001222851889303
+        let k = 0.9
+        let c = y / 1.0
+        if c >= cut {
+            return 0.219 * ((pow(10.0, (c - 0.616596 - 0.03) / 0.432699) - 0.037584) / 0.644) / k
+        }
+        return (c - cut) / (3.53881278538813 * k)
+    }
+
+    public static func linearToSLog2(_ x: Double) -> Double {
+        let scaled = x * 0.9 / 0.219
+        if x >= 0.0 {
+            return 0.432699 * log10(scaled * 0.644 + 0.037584) + 0.616596 + 0.03
+        }
+        return x * 3.53881278538813 * 0.9 + 0.030001222851889303
+    }
+
+    // 5. DJI D-Log & D-Log M
     public static func dlogToLinear(_ y: Double) -> Double {
         if y <= 0.14 {
             return (y - 0.0929) / 6.025
@@ -156,6 +429,31 @@ public enum ColorPipeline {
         return (pow(10.0, (y - 0.389616) / 0.256663) - 0.0108) / 0.9892
     }
 
+    public static func linearToDLog(_ x: Double) -> Double {
+        if x <= 0.0078 {
+            return 6.025 * x + 0.0929
+        }
+        return log10(x * 0.9892 + 0.0108) * 0.256663 + 0.389616
+    }
+
+    /// DJI D-Log M (invertible Log curve modeled on DJI Pocket 3/4 & Action 4/5 10-bit Log-M: 0.18 -> ~0.39)
+    public static func dlogMToLinear(_ y: Double) -> Double {
+        let a = 0.988, b = 0.012, c = 0.255, d = 0.418, cut = 0.125, slope = 5.4
+        if y < cut {
+            return (y - 0.090) / slope
+        }
+        return (pow(10.0, (y - d) / c) - b) / a
+    }
+
+    public static func linearToDLogM(_ x: Double) -> Double {
+        let a = 0.988, b = 0.012, c = 0.255, d = 0.418, linCut = 0.00648, slope = 5.4
+        if x < linCut {
+            return slope * x + 0.090
+        }
+        return c * log10(max(1e-6, a * x + b)) + d
+    }
+
+    // 6. Canon C-Log3, C-Log2, C-Log
     public static func clog3ToLinear(_ y: Double) -> Double {
         if y < 0.097465473 {
             return -(pow(10.0, (0.12783901 - y) / 0.36726845) - 1.0) / 14.98325
@@ -165,32 +463,205 @@ public enum ColorPipeline {
         return (pow(10.0, (y - 0.12267544) / 0.36726845) - 1.0) / 14.98325
     }
 
+    public static func linearToCLog3(_ x: Double) -> Double {
+        if x < -0.014 {
+            return -0.36726845 * log10(1.0 - 14.98325 * x) + 0.12783901
+        } else if x <= 0.014 {
+            return 1.9754998 * x + 0.12512219
+        }
+        return 0.36726845 * log10(14.98325 * x + 1.0) + 0.12267544
+    }
+
+    public static func clog2ToLinear(_ y: Double) -> Double {
+        if y < 0.092864125 {
+            return -(pow(10.0, (0.092864125 - y) / 0.24136077) - 1.0) / 87.099375 * 0.9
+        }
+        return (pow(10.0, (y - 0.092864125) / 0.24136077) - 1.0) / 87.099375 * 0.9
+    }
+
+    public static func linearToCLog2(_ x: Double) -> Double {
+        if x < 0.0 {
+            return -0.24136077 * log10(1.0 - 87.099375 * (x / 0.9)) + 0.092864125
+        }
+        return 0.24136077 * log10(87.099375 * (x / 0.9) + 1.0) + 0.092864125
+    }
+
+    public static func clogToLinear(_ y: Double) -> Double {
+        if y < 0.0730597 {
+            return -(pow(10.0, (0.0730597 - y) / 0.529136) - 1.0) / 10.1596 * 0.9
+        }
+        return (pow(10.0, (y - 0.0730597) / 0.529136) - 1.0) / 10.1596 * 0.9
+    }
+
+    public static func linearToCLog(_ x: Double) -> Double {
+        if x < 0.0 {
+            return -0.529136 * log10(1.0 - 10.1596 * (x / 0.9)) + 0.0730597
+        }
+        return 0.529136 * log10(10.1596 * (x / 0.9) + 1.0) + 0.0730597
+    }
+
+    // 7. Fujifilm F-Log2 & F-Log
     public static func flog2ToLinear(_ y: Double) -> Double {
-        let a = 5.555556
-        let b = 0.064829
-        let c = 0.245281
-        let d = 0.384316
-        let e = 8.799461
-        let f = 0.092864
+        let a = 5.555556, b = 0.064829, c = 0.245281, d = 0.384316, e = 8.799461, f = 0.092864
         let cut2 = 0.100686685370811
-        if y >= cut2 {
-            return (pow(10.0, (y - d) / c) - b) / a
-        }
-        return (y - f) / e
+        return y >= cut2 ? (pow(10.0, (y - d) / c) - b) / a : (y - f) / e
     }
 
+    public static func linearToFLog2(_ x: Double) -> Double {
+        let a = 5.555556, b = 0.064829, c = 0.245281, d = 0.384316, e = 8.799461, f = 0.092864
+        let cut1 = 0.000889
+        return x >= cut1 ? c * log10(a * x + b) + d : e * x + f
+    }
+
+    public static func flogToLinear(_ y: Double) -> Double {
+        let a = 0.555556, b = 0.009468, c = 0.344676, d = 0.790453, e = 8.735631, f = 0.092864
+        let cut2 = 0.100537775223865
+        return y >= cut2 ? (pow(10.0, (y - d) / c) - b) / a : (y - f) / e
+    }
+
+    public static func linearToFLog(_ x: Double) -> Double {
+        let a = 0.555556, b = 0.009468, c = 0.344676, d = 0.790453, e = 8.735631, f = 0.092864
+        let cut1 = 0.00089
+        return x >= cut1 ? c * log10(a * x + b) + d : e * x + f
+    }
+
+    // 8. Panasonic V-Log
     public static func vlogToLinear(_ y: Double) -> Double {
-        let b = 0.00873
-        let c = 0.241514
-        let d = 0.598206
-        let cut2 = 0.181
-        if y < cut2 {
-            return (y - 0.125) / 5.6
-        }
-        return pow(10.0, (y - d) / c) - b
+        let b = 0.00873, c = 0.241514, d = 0.598206, cut2 = 0.181
+        return y < cut2 ? (y - 0.125) / 5.6 : pow(10.0, (y - d) / c) - b
     }
 
-    // MARK: - CIE 1931 Gamut Matrices (All D65 White Point)
+    public static func linearToVLog(_ x: Double) -> Double {
+        let b = 0.00873, c = 0.241514, d = 0.598206, cut1 = 0.01
+        return x < cut1 ? 5.6 * x + 0.125 : c * log10(x + b) + d
+    }
+
+    // 9. DaVinci Intermediate
+    public static func davinciIntermediateToLinear(_ y: Double) -> Double {
+        let A = 0.0075, B = 7.0, C = 0.07329248, M = 10.44426855, logCut = 0.02740668
+        if y <= logCut {
+            return y / M
+        }
+        return pow(2.0, (y / C) - B) - A
+    }
+
+    public static func linearToDaVinciIntermediate(_ x: Double) -> Double {
+        let A = 0.0075, B = 7.0, C = 0.07329248, M = 10.44426855, linCut = 0.00262409
+        if x <= linCut {
+            return x * M
+        }
+        return (log2(x + A) + B) * C
+    }
+
+    // 10. ARRI LogC3 (EI 800) & ARRI LogC4
+    public static func logC3ToLinear(_ y: Double) -> Double {
+        let cut = 0.010591, a = 5.555556, b = 0.052272, c = 0.247190, d = 0.385537, e = 5.367655, f = 0.092809
+        let eCut = e * cut + f
+        return y > eCut ? (pow(10.0, (y - d) / c) - b) / a : (y - f) / e
+    }
+
+    public static func linearToLogC3(_ x: Double) -> Double {
+        let cut = 0.010591, a = 5.555556, b = 0.052272, c = 0.247190, d = 0.385537, e = 5.367655, f = 0.092809
+        return x > cut ? c * log10(a * x + b) + d : e * x + f
+    }
+
+    public static func logC4ToLinear(_ y: Double) -> Double {
+        let a = 2231.8263090676883, b = 0.9071358748778103, c = 0.09286412512218964
+        let s = (7.0 * log(2.0) * pow(2.0, 7.0 - 14.0 * c / b)) / (a * b)
+        let t = (pow(2.0, 14.0 * (-c / b) + 6.0) - 64.0) / a
+        if y < 0.0 {
+            return y * s + t
+        }
+        let p = 14.0 * (y - c) / b + 6.0
+        return (pow(2.0, p) - 64.0) / a
+    }
+
+    public static func linearToLogC4(_ x: Double) -> Double {
+        let a = 2231.8263090676883, b = 0.9071358748778103, c = 0.09286412512218964
+        let s = (7.0 * log(2.0) * pow(2.0, 7.0 - 14.0 * c / b)) / (a * b)
+        let t = (pow(2.0, 14.0 * (-c / b) + 6.0) - 64.0) / a
+        if x < t {
+            return (x - t) / s
+        }
+        return (log2(a * x + 64.0) - 6.0) / 14.0 * b + c
+    }
+
+    // 11. ACEScct
+    public static func acesCCTToLinear(_ y: Double) -> Double {
+        let encCut = 0.155251141552511
+        if y <= encCut {
+            return (y - 0.0729055341958355) / 10.5402377416545
+        }
+        return pow(2.0, y * 17.52 - 9.72)
+    }
+
+    public static func linearToACESCCT(_ x: Double) -> Double {
+        let linCut = 0.0078125
+        if x <= linCut {
+            return 10.5402377416545 * x + 0.0729055341958355
+        }
+        return (log2(x) + 9.72) / 17.52
+    }
+
+    // 12. Apple Log (Official Apple Log Profile whitepaper)
+    public static func appleLogToLinear(_ y: Double) -> Double {
+        let r0 = -0.05641088, rt = 0.01, c = 47.28711236, beta = 0.00964052, gamma = 0.08550479, delta = 0.69336945
+        let pt = c * pow(rt - r0, 2.0)
+        if y < pt {
+            return -sqrt(max(0.0, y) / c) + r0
+        }
+        return pow(2.0, (y - delta) / gamma) - beta
+    }
+
+    public static func linearToAppleLog(_ x: Double) -> Double {
+        let r0 = -0.05641088, rt = 0.01, c = 47.28711236, beta = 0.00964052, gamma = 0.08550479, delta = 0.69336945
+        if x < r0 {
+            return 0.0
+        } else if x < rt {
+            return c * pow(x - r0, 2.0)
+        }
+        return gamma * log2(x + beta) + delta
+    }
+
+    // 13. Nikon N-Log
+    public static func nlogToLinear(_ y: Double) -> Double {
+        let cut = 452.0 / 1023.0
+        if y < cut {
+            return pow(max(0.0, y * 1023.0 / 650.0), 3.0) - 0.0075
+        }
+        return exp((y * 1023.0 - 619.0) / 150.0)
+    }
+
+    public static func linearToNLog(_ x: Double) -> Double {
+        let cut = 0.328
+        if x < cut {
+            return (650.0 * pow(max(0.0, x + 0.0075), 1.0 / 3.0)) / 1023.0
+        }
+        return (150.0 * log(x) + 619.0) / 1023.0
+    }
+
+    // 14. Blackmagic Film Gen 5
+    public static func bmdGen5ToLinear(_ y: Double) -> Double {
+        let a = 0.08692876065491224, b = 0.005494072432257808, c = 0.5300133392291939
+        let d = 8.283605932402494, e = 0.09246575342465753
+        let logCut = 0.13388378308667
+        if y < logCut {
+            return (y - e) / d
+        }
+        return exp((y - c) / a) - b
+    }
+
+    public static func linearToBMDGen5(_ x: Double) -> Double {
+        let a = 0.08692876065491224, b = 0.005494072432257808, c = 0.5300133392291939
+        let d = 8.283605932402494, e = 0.09246575342465753
+        let linCut = 0.005
+        if x < linCut {
+            return d * x + e
+        }
+        return a * log(x + b) + c
+    }
+
+    // MARK: - CIE 1931 Gamut Matrices
 
     private struct RGBPrimaries {
         let rx: Double, ry: Double
@@ -260,21 +731,32 @@ public enum ColorPipeline {
 
     private enum Gamut {
         case rec709
+        case displayP3
         case redWideGamutRGB
         case sGamut3Cine
+        case sGamut3
         case djiDGamut
         case canonCinemaGamut
         case bt2020
         case vGamut
+        case davinciWideGamut
+        case arriAWG3
+        case arriAWG4
+        case acesAP1
+        case bmdWideGamutGen5
 
         var primaries: RGBPrimaries {
             switch self {
             case .rec709:
                 return RGBPrimaries(rx: 0.6400, ry: 0.3300, gx: 0.3000, gy: 0.6000, bx: 0.1500, by: 0.0600, wx: 0.3127, wy: 0.3290)
+            case .displayP3:
+                return RGBPrimaries(rx: 0.6800, ry: 0.3200, gx: 0.2650, gy: 0.6900, bx: 0.1500, by: 0.0600, wx: 0.3127, wy: 0.3290)
             case .redWideGamutRGB:
                 return RGBPrimaries(rx: 0.780308, ry: 0.304253, gx: 0.121595, gy: 1.493994, bx: 0.095612, by: -0.084589, wx: 0.3127, wy: 0.3290)
             case .sGamut3Cine:
                 return RGBPrimaries(rx: 0.76600, ry: 0.27500, gx: 0.22500, gy: 0.80000, bx: 0.08900, by: -0.08700, wx: 0.3127, wy: 0.3290)
+            case .sGamut3:
+                return RGBPrimaries(rx: 0.7300, ry: 0.2800, gx: 0.1400, gy: 0.8550, bx: 0.1000, by: -0.0500, wx: 0.3127, wy: 0.3290)
             case .djiDGamut:
                 return RGBPrimaries(rx: 0.7100, ry: 0.3100, gx: 0.2100, gy: 0.8800, bx: 0.0900, by: -0.0800, wx: 0.3127, wy: 0.3290)
             case .canonCinemaGamut:
@@ -283,7 +765,37 @@ public enum ColorPipeline {
                 return RGBPrimaries(rx: 0.7080, ry: 0.2920, gx: 0.1700, gy: 0.7970, bx: 0.1310, by: 0.0460, wx: 0.3127, wy: 0.3290)
             case .vGamut:
                 return RGBPrimaries(rx: 0.7300, ry: 0.2800, gx: 0.1650, gy: 0.8400, bx: 0.1000, by: -0.0300, wx: 0.3127, wy: 0.3290)
+            case .davinciWideGamut:
+                return RGBPrimaries(rx: 0.8000, ry: 0.3130, gx: 0.1682, gy: 0.9877, bx: 0.0790, by: -0.1155, wx: 0.3127, wy: 0.3290)
+            case .arriAWG3:
+                return RGBPrimaries(rx: 0.6840, ry: 0.3130, gx: 0.2210, gy: 0.8480, bx: 0.0861, by: -0.1020, wx: 0.3127, wy: 0.3290)
+            case .arriAWG4:
+                return RGBPrimaries(rx: 0.7347, ry: 0.2653, gx: 0.1424, gy: 0.8576, bx: 0.0991, by: -0.0308, wx: 0.3127, wy: 0.3290)
+            case .acesAP1:
+                // D60 white point adapted smoothly using AP1 primaries
+                return RGBPrimaries(rx: 0.7130, ry: 0.2930, gx: 0.1650, gy: 0.8300, bx: 0.1280, by: 0.0440, wx: 0.32168, wy: 0.33767)
+            case .bmdWideGamutGen5:
+                return RGBPrimaries(rx: 0.7177215, ry: 0.3171181, gx: 0.2280410, gy: 0.8615690, bx: 0.1005841, by: -0.0820452, wx: 0.3127, wy: 0.3290)
             }
+        }
+    }
+
+    private static func gamut(for profile: ColorSpaceProfile) -> Gamut {
+        switch profile {
+        case .rec709, .linear, .canonCLog, .djiDLogM: return .rec709
+        case .displayP3: return .displayP3
+        case .sonySLog3Cine: return .sGamut3Cine
+        case .sonySLog3, .sonySLog2: return .sGamut3
+        case .djiDLog: return .djiDGamut
+        case .canonCLog3, .canonCLog2: return .canonCinemaGamut
+        case .fujiFLog2, .fujiFLog, .appleLog, .nikonNLog: return .bt2020
+        case .panasonicVLog: return .vGamut
+        case .redLog3G10: return .redWideGamutRGB
+        case .davinciIntermediate: return .davinciWideGamut
+        case .arriLogC3: return .arriAWG3
+        case .arriLogC4: return .arriAWG4
+        case .acesCCT: return .acesAP1
+        case .bmdFilmGen5: return .bmdWideGamutGen5
         }
     }
 
@@ -309,37 +821,59 @@ public enum ColorPipeline {
         ))
     }
 
+    /// 3x3 Bradford chromatic adaptation matrix when converting between D65 and ACES AP1 (D60)
     private static func conversionMatrix(from src: Gamut, to dst: Gamut) -> Mat3 {
         if src == dst { return .identity }
-        let mSrc = rgbToXYZMatrix(src.primaries)
-        let mDstInv = rgbToXYZMatrix(dst.primaries).inverted()
-        return mDstInv.mul(mSrc)
+        let sp = src.primaries
+        let dp = dst.primaries
+        let mSrc = rgbToXYZMatrix(sp)
+        let mDstInv = rgbToXYZMatrix(dp).inverted()
+
+        if abs(sp.wx - dp.wx) < 1e-4 && abs(sp.wy - dp.wy) < 1e-4 {
+            return mDstInv.mul(mSrc)
+        }
+
+        // Bradford CAT
+        let bradford = Mat3(m: (
+            0.8951, 0.2664, -0.1614,
+            -0.7502, 1.7135, 0.0367,
+            0.0389, -0.0685, 1.0296
+        ))
+        let bradfordInv = bradford.inverted()
+
+        let ws = (sp.wx / sp.wy, 1.0, (1.0 - sp.wx - sp.wy) / sp.wy)
+        let wd = (dp.wx / dp.wy, 1.0, (1.0 - dp.wx - dp.wy) / dp.wy)
+        let (rS, gS, bS) = bradford.mulVec(ws.0, ws.1, ws.2)
+        let (rD, gD, bD) = bradford.mulVec(wd.0, wd.1, wd.2)
+
+        let scale = Mat3(m: (
+            rD / rS, 0, 0,
+            0, gD / gS, 0,
+            0, 0, bD / bS
+        ))
+        let cat = bradfordInv.mul(scale.mul(bradford))
+        return mDstInv.mul(cat.mul(mSrc))
     }
 
-    /// Gentle filmic highlight rolloff above 0.50 linear so Log super-whites map smoothly into Rec.709 [0, 1]
     private static func filmicShoulder(_ x: Double) -> Double {
         if x <= 0.0 { return 0.0 }
         let pivot = 0.18
         if x <= pivot { return x }
-        // Parametric knee mapping high stops into [pivot, 1.0] while preserving derivative near pivot
         let over = x - pivot
         let head = 1.0 - pivot
         return pivot + (over / (1.0 + over / head))
     }
 
-    // MARK: - Cube Builder & Cache
+    // MARK: - Cube Generation & Blending
 
-    public static func cubeData(for transform: ColorSpaceTransform, customLUTURL: URL? = nil) throws -> ColorCubeData? {
-        if transform == .keepOriginal { return nil }
-        if transform == .customCubeLUT {
-            guard let lutURL = customLUTURL else {
-                throw ColorPipelineError.missingCustomLUT
-            }
-            return try parseCubeFile(at: lutURL)
-        }
-
+    public static func cstCubeData(
+        from input: ColorSpaceProfile,
+        to output: ColorSpaceProfile,
+        applyToneMapping: Bool = true
+    ) -> ColorCubeData {
+        let key = CSTCacheKey(input: input, output: output, toneMap: applyToneMapping)
         cubeCacheLock.lock()
-        if let cached = cubeCache[transform] {
+        if let cached = cstCubeCache[key] {
             cubeCacheLock.unlock()
             return cached
         }
@@ -349,29 +883,33 @@ public enum ColorPipeline {
         var floats = [Float]()
         floats.reserveCapacity(dim * dim * dim * 4)
 
-        let spec = transformSpec(for: transform)
-        let matrix = conversionMatrix(from: spec.srcGamut, to: spec.dstGamut)
+        let matrix = conversionMatrix(from: gamut(for: input), to: gamut(for: output))
+        let shouldRolloff = applyToneMapping && input.isLogSpace && output.isDisplayReferred
 
         for bIdx in 0..<dim {
             let fb = Double(bIdx) / Double(dim - 1)
-            let lb = spec.decode(fb)
+            let lb = toLinear(fb, profile: input)
             for gIdx in 0..<dim {
                 let fg = Double(gIdx) / Double(dim - 1)
-                let lg = spec.decode(fg)
+                let lg = toLinear(fg, profile: input)
                 for rIdx in 0..<dim {
                     let fr = Double(rIdx) / Double(dim - 1)
-                    let lr = spec.decode(fr)
+                    let lr = toLinear(fr, profile: input)
 
                     var (mr, mg, mb) = matrix.mulVec(lr, lg, lb)
-                    if spec.applyRec709Rolloff {
+                    if shouldRolloff {
                         mr = filmicShoulder(max(0.0, mr))
                         mg = filmicShoulder(max(0.0, mg))
                         mb = filmicShoulder(max(0.0, mb))
+                    } else if output == .rec709 || output == .displayP3 || output == .linear {
+                        mr = max(0.0, mr)
+                        mg = max(0.0, mg)
+                        mb = max(0.0, mb)
                     }
 
-                    let outR = Float(min(1.0, max(0.0, spec.encode(mr))))
-                    let outG = Float(min(1.0, max(0.0, spec.encode(mg))))
-                    let outB = Float(min(1.0, max(0.0, spec.encode(mb))))
+                    let outR = Float(min(1.0, max(0.0, fromLinear(mr, profile: output))))
+                    let outG = Float(min(1.0, max(0.0, fromLinear(mg, profile: output))))
+                    let outB = Float(min(1.0, max(0.0, fromLinear(mb, profile: output))))
 
                     floats.append(outR)
                     floats.append(outG)
@@ -385,48 +923,82 @@ public enum ColorPipeline {
         let cube = ColorCubeData(dimension: dim, data: data)
 
         cubeCacheLock.lock()
-        cubeCache[transform] = cube
+        cstCubeCache[key] = cube
         cubeCacheLock.unlock()
         return cube
     }
 
-    private struct TransformSpec {
-        let srcGamut: Gamut
-        let dstGamut: Gamut
-        let decode: (Double) -> Double
-        let encode: (Double) -> Double
-        let applyRec709Rolloff: Bool
+    public static func blendCubeWithIdentity(_ cube: ColorCubeData, intensity: Double) -> ColorCubeData {
+        let alpha = Float(min(1.0, max(0.0, intensity)))
+        if alpha >= 0.999 { return cube }
+
+        let dim = cube.dimension
+        let count = dim * dim * dim
+        var outFloats = [Float](repeating: 0, count: count * 4)
+
+        cube.data.withUnsafeBytes { raw in
+            let src = raw.bindMemory(to: Float.self)
+            guard src.count >= count * 4 else { return }
+
+            for bIdx in 0..<dim {
+                let idB = Float(bIdx) / Float(dim - 1)
+                for gIdx in 0..<dim {
+                    let idG = Float(gIdx) / Float(dim - 1)
+                    for rIdx in 0..<dim {
+                        let idR = Float(rIdx) / Float(dim - 1)
+                        let idx = (bIdx * dim * dim + gIdx * dim + rIdx) * 4
+
+                        outFloats[idx]     = idR + (src[idx]     - idR) * alpha
+                        outFloats[idx + 1] = idG + (src[idx + 1] - idG) * alpha
+                        outFloats[idx + 2] = idB + (src[idx + 2] - idB) * alpha
+                        outFloats[idx + 3] = 1.0
+                    }
+                }
+            }
+        }
+
+        let blendedData = outFloats.withUnsafeBufferPointer { Data(buffer: $0) }
+        return ColorCubeData(dimension: dim, data: blendedData)
     }
 
-    private static func transformSpec(for transform: ColorSpaceTransform) -> TransformSpec {
-        switch transform {
-        case .rec709ToLog3G10:
-            return TransformSpec(srcGamut: .rec709, dstGamut: .redWideGamutRGB, decode: rec709ToLinear, encode: linearToLog3G10, applyRec709Rolloff: false)
-        case .slog3ToLog3G10:
-            return TransformSpec(srcGamut: .sGamut3Cine, dstGamut: .redWideGamutRGB, decode: slog3ToLinear, encode: linearToLog3G10, applyRec709Rolloff: false)
-        case .dlogToLog3G10:
-            return TransformSpec(srcGamut: .djiDGamut, dstGamut: .redWideGamutRGB, decode: dlogToLinear, encode: linearToLog3G10, applyRec709Rolloff: false)
-        case .clog3ToLog3G10:
-            return TransformSpec(srcGamut: .canonCinemaGamut, dstGamut: .redWideGamutRGB, decode: clog3ToLinear, encode: linearToLog3G10, applyRec709Rolloff: false)
-        case .flog2ToLog3G10:
-            return TransformSpec(srcGamut: .bt2020, dstGamut: .redWideGamutRGB, decode: flog2ToLinear, encode: linearToLog3G10, applyRec709Rolloff: false)
-        case .vlogToLog3G10:
-            return TransformSpec(srcGamut: .vGamut, dstGamut: .redWideGamutRGB, decode: vlogToLinear, encode: linearToLog3G10, applyRec709Rolloff: false)
-        case .log3G10ToRec709:
-            return TransformSpec(srcGamut: .redWideGamutRGB, dstGamut: .rec709, decode: log3G10ToLinear, encode: linearToRec709, applyRec709Rolloff: true)
-        case .slog3ToRec709:
-            return TransformSpec(srcGamut: .sGamut3Cine, dstGamut: .rec709, decode: slog3ToLinear, encode: linearToRec709, applyRec709Rolloff: true)
-        case .dlogToRec709:
-            return TransformSpec(srcGamut: .djiDGamut, dstGamut: .rec709, decode: dlogToLinear, encode: linearToRec709, applyRec709Rolloff: true)
-        case .clog3ToRec709:
-            return TransformSpec(srcGamut: .canonCinemaGamut, dstGamut: .rec709, decode: clog3ToLinear, encode: linearToRec709, applyRec709Rolloff: true)
-        case .flog2ToRec709:
-            return TransformSpec(srcGamut: .bt2020, dstGamut: .rec709, decode: flog2ToLinear, encode: linearToRec709, applyRec709Rolloff: true)
-        case .vlogToRec709:
-            return TransformSpec(srcGamut: .vGamut, dstGamut: .rec709, decode: vlogToLinear, encode: linearToRec709, applyRec709Rolloff: true)
-        case .keepOriginal, .customCubeLUT:
-            return TransformSpec(srcGamut: .rec709, dstGamut: .rec709, decode: { $0 }, encode: { $0 }, applyRec709Rolloff: false)
+    public static func makeFilters(
+        grading: ColorGradingConfig,
+        lutLibrary: LUTLibrary = .shared
+    ) throws -> [CIFilter] {
+        var filters: [CIFilter] = []
+
+        if grading.hasActiveCST {
+            let cstCube = cstCubeData(
+                from: grading.inputSpace,
+                to: grading.effectiveOutputSpace,
+                applyToneMapping: grading.applyToneMapping
+            )
+            if let f = makeColorCubeFilter(cube: cstCube) {
+                filters.append(f)
+            }
         }
+
+        if let lutID = grading.lutID, !lutID.isEmpty, grading.lutIntensity > 0.001 {
+            let rawLUT = try lutLibrary.cubeData(for: lutID)
+            let blended = blendCubeWithIdentity(rawLUT, intensity: grading.lutIntensity)
+            if let f = makeColorCubeFilter(cube: blended) {
+                filters.append(f)
+            }
+        }
+
+        return filters
+    }
+
+    public static func apply(filters: [CIFilter], to image: CIImage) -> CIImage {
+        var current = image
+        let extent = image.extent
+        for filter in filters {
+            filter.setValue(current, forKey: kCIInputImageKey)
+            if let out = filter.outputImage {
+                current = out.cropped(to: extent)
+            }
+        }
+        return current
     }
 
     // MARK: - .cube 3D LUT Parser
@@ -464,7 +1036,6 @@ public enum ColorPipeline {
                 continue
             } else if parts.count >= 3,
                       let r = Float(parts[0]), let g = Float(parts[1]), let b = Float(parts[2]) {
-                // Normalize if domain differs from [0,1]
                 let nr = normalize(r, min: domainMin.0, max: domainMax.0)
                 let ng = normalize(g, min: domainMin.1, max: domainMax.1)
                 let nb = normalize(b, min: domainMin.2, max: domainMax.2)

@@ -117,10 +117,13 @@ struct MainWindowView: View {
                         .padding(.top, 10)
                 }
 
-                if state.activeTab == .ditImport {
+                switch state.activeTab {
+                case .ditImport:
                     ditImportContent
-                } else {
+                case .transcode:
                     TranscodeView(state: state)
+                case .lutStudio:
+                    LUTStudioView(state: state)
                 }
             }
             .background(
@@ -232,8 +235,16 @@ struct MainWindowView: View {
     // MARK: - Top Header
 
     private var headerBar: some View {
-        HStack(spacing: 12) {
-            Text(state.activeTab == .ditImport ? "DIT Auto Import" : "ProRes · Log3G10 · HandBrake 转码工作台")
+        let titleText: String = {
+            switch state.activeTab {
+            case .ditImport: return "DIT Auto Import"
+            case .transcode: return "ProRes · 全厂商色彩空间 CST · HandBrake 转码工作台"
+            case .lutStudio: return "LUT 调色与照片套色工作台"
+            }
+        }()
+
+        return HStack(spacing: 12) {
+            Text(titleText)
                 .font(DITFont.medium(19.5))
                 .foregroundColor(textPrimary)
 
@@ -308,7 +319,8 @@ struct MainWindowView: View {
     // MARK: - Left Column (Product Showcase / Connected Devices + Note + Preview + Dest + Video Prompt)
 
     private var leftColumn: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        let dualPrompt = (state.selectedVideoCount > 0 && state.selectedPhotoCount > 0)
+        return VStack(alignment: .leading, spacing: dualPrompt ? 8 : 11) {
             deviceTraysSection
             tripNoteSlot
             folderPreviewStrip
@@ -316,6 +328,10 @@ struct MainWindowView: View {
 
             if state.selectedVideoCount > 0 {
                 videoTranscodeOptionCard
+            }
+
+            if state.selectedPhotoCount > 0 {
+                photoLUTOptionCard
             }
 
             Spacer(minLength: 0)
@@ -891,22 +907,22 @@ struct MainWindowView: View {
         return false
     }
 
-    // Inline Video Detection -> Auto-Transcode Card (Point 7)
+    // Inline Video Detection -> Auto-Transcode Card (Point 7 + Full Vendor CST)
     private var videoTranscodeOptionCard: some View {
         let importCodecOptions: [TranscodeCodecPreset] = [
             .prores422HQ, .prores422, .prores422LT, .prores422Proxy, .prores4444,
             .vtH265_10bit, .vtH264, .dnxhrHQX
         ]
-        let importColorOptions: [ColorSpaceTransform] = ColorSpaceTransform.allCases.filter { $0 != .customCubeLUT }
+        let colorLabel = state.importVideoGrading.shortBadge
 
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "film")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(braunOrange)
 
                 Text("检测到 \(state.selectedVideoCount) 个视频素材 · 导出时是否同步转码？")
-                    .font(DITFont.medium(12.5))
+                    .font(DITFont.medium(12))
                     .foregroundColor(textPrimary)
                     .lineLimit(1)
 
@@ -923,37 +939,10 @@ struct MainWindowView: View {
             }
 
             if state.autoTranscodeOnImport {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     if state.isSnapshotPreview {
-                        HStack(spacing: 5) {
-                            Text("格式")
-                                .font(DITFont.regular(11))
-                                .foregroundColor(textSecondary)
-                            Text(state.importTranscodeCodec.shortBadge)
-                                .font(DITFont.semibold(11.5))
-                                .foregroundColor(textPrimary)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(textSecondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .recessedSlot(cornerRadius: 7)
-
-                        HStack(spacing: 5) {
-                            Text("色彩")
-                                .font(DITFont.regular(11))
-                                .foregroundColor(textSecondary)
-                            Text(state.importTranscodeColor.shortBadge)
-                                .font(DITFont.semibold(11.5))
-                                .foregroundColor(state.importTranscodeColor == .keepOriginal ? textPrimary : braunOrange)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(textSecondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .recessedSlot(cornerRadius: 7)
+                        compactSlotPill(prefix: "格式", value: state.importTranscodeCodec.shortBadge)
+                        compactSlotPill(prefix: "色彩", value: colorLabel, highlight: state.importVideoGrading.isActive)
                     } else {
                         Menu {
                             ForEach(importCodecOptions) { codec in
@@ -962,45 +951,43 @@ struct MainWindowView: View {
                                 }
                             }
                         } label: {
-                            HStack(spacing: 5) {
-                                Text("格式")
-                                    .font(DITFont.regular(11))
-                                    .foregroundColor(textSecondary)
-                                Text(state.importTranscodeCodec.shortBadge)
-                                    .font(DITFont.semibold(11.5))
-                                    .foregroundColor(textPrimary)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundColor(textSecondary)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .recessedSlot(cornerRadius: 7)
+                            compactSlotPill(prefix: "格式", value: state.importTranscodeCodec.shortBadge)
                         }
                         .menuStyle(.borderlessButton)
                         .disabled(state.isJobRunning)
 
                         Menu {
-                            ForEach(importColorOptions) { tf in
-                                Button(tf.displayName) {
-                                    state.importTranscodeColor = tf
+                            Button("保持原片色彩") {
+                                state.importVideoGrading.enableCST = false
+                            }
+                            Divider()
+                            ForEach(ColorSpaceVendorGroup.allCases) { group in
+                                Section(group.displayName) {
+                                    ForEach(ColorSpaceProfile.profiles(in: group)) { profile in
+                                        Button("\(profile.displayName) → \(state.importVideoGrading.effectiveOutputSpace.shortBadge)") {
+                                            state.importVideoGrading.enableCST = true
+                                            state.importVideoGrading.inputSpace = profile
+                                        }
+                                    }
+                                }
+                            }
+                            Divider()
+                            Menu("进阶输出空间 (\(state.importVideoGrading.effectiveOutputSpace.shortBadge))") {
+                                Button("默认还原 Rec.709") {
+                                    state.importVideoGrading.advancedOutputEnabled = false
+                                    state.importVideoGrading.outputSpace = .rec709
+                                }
+                                Divider()
+                                ForEach(ColorSpaceProfile.advancedOutputProfiles) { outSpace in
+                                    Button(outSpace.displayName) {
+                                        state.importVideoGrading.enableCST = true
+                                        state.importVideoGrading.advancedOutputEnabled = (outSpace != .rec709)
+                                        state.importVideoGrading.outputSpace = outSpace
+                                    }
                                 }
                             }
                         } label: {
-                            HStack(spacing: 5) {
-                                Text("色彩")
-                                    .font(DITFont.regular(11))
-                                    .foregroundColor(textSecondary)
-                                Text(state.importTranscodeColor.shortBadge)
-                                    .font(DITFont.semibold(11.5))
-                                    .foregroundColor(state.importTranscodeColor == .keepOriginal ? textPrimary : braunOrange)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundColor(textSecondary)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .recessedSlot(cornerRadius: 7)
+                            compactSlotPill(prefix: "色彩", value: colorLabel, highlight: state.importVideoGrading.isActive)
                         }
                         .menuStyle(.borderlessButton)
                         .disabled(state.isJobRunning)
@@ -1009,18 +996,129 @@ struct MainWindowView: View {
                     Spacer()
 
                     Text("输出至 /transcoded")
-                        .font(DITFont.regular(11))
+                        .font(DITFont.regular(10.5))
                         .foregroundColor(textSecondary)
                 }
             }
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .ceramicCard(cornerRadius: 10)
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(state.autoTranscodeOnImport ? braunOrange.opacity(0.45) : Color.clear, lineWidth: 1)
         )
+    }
+
+    // Inline Photo Detection -> Auto-LUT Export Card
+    private var photoLUTOptionCard: some View {
+        let lutName = LUTLibrary.shared.lutName(for: state.importPhotoGrading.lutID)
+        let pct = Int((state.importPhotoGrading.lutIntensity * 100).rounded())
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "camera.filters")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(braunOrange)
+
+                Text("检测到 \(state.selectedPhotoCount) 张照片（JPG \(state.selectedJPGPhotoCount) · RAW \(state.selectedRAWPhotoCount)）· 导出时套 LUT？")
+                    .font(DITFont.medium(12))
+                    .foregroundColor(textPrimary)
+                    .lineLimit(1)
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    optionPillButton("仅原片归档", active: !state.autoPhotoLUTOnImport) {
+                        state.autoPhotoLUTOnImport = false
+                    }
+                    optionPillButton("套用 LUT", active: state.autoPhotoLUTOnImport) {
+                        state.autoPhotoLUTOnImport = true
+                    }
+                }
+            }
+
+            if state.autoPhotoLUTOnImport {
+                HStack(spacing: 7) {
+                    if state.isSnapshotPreview {
+                        compactSlotPill(prefix: "LUT", value: lutName, highlight: true)
+                        compactSlotPill(prefix: "强度", value: "\(pct)%")
+                        compactSlotPill(prefix: "策略", value: state.importPhotoLUTStrategy.shortLabel)
+                    } else {
+                        Menu {
+                            ForEach(state.availableLUTs) { lut in
+                                Button("\(lut.name) (\(lut.category))") {
+                                    state.importPhotoGrading.lutID = lut.id
+                                }
+                            }
+                            Divider()
+                            Button("导入新的 .cube LUT…") {
+                                state.onImportCubeLUT?("importPhoto")
+                            }
+                        } label: {
+                            compactSlotPill(prefix: "LUT", value: lutName, highlight: true)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .disabled(state.isJobRunning)
+
+                        Menu {
+                            ForEach([0.4, 0.65, 0.85, 1.0], id: \.self) { val in
+                                Button("\(Int((val * 100).rounded()))%") {
+                                    state.importPhotoGrading.lutIntensity = val
+                                }
+                            }
+                        } label: {
+                            compactSlotPill(prefix: "强度", value: "\(pct)%")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .disabled(state.isJobRunning)
+
+                        Menu {
+                            ForEach(PhotoLUTTargetStrategy.allCases) { strat in
+                                Button(strat.displayName) {
+                                    state.importPhotoLUTStrategy = strat
+                                }
+                            }
+                        } label: {
+                            compactSlotPill(prefix: "策略", value: state.importPhotoLUTStrategy.shortLabel)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .disabled(state.isJobRunning)
+                    }
+
+                    Spacer()
+
+                    Text("保存至 /lut")
+                        .font(DITFont.regular(10.5))
+                        .foregroundColor(textSecondary)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .ceramicCard(cornerRadius: 10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(state.autoPhotoLUTOnImport ? braunOrange.opacity(0.45) : Color.clear, lineWidth: 1)
+        )
+    }
+
+    private func compactSlotPill(prefix: String, value: String, highlight: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Text(prefix)
+                .font(DITFont.regular(10.5))
+                .foregroundColor(textSecondary)
+            Text(value)
+                .font(DITFont.semibold(11))
+                .foregroundColor(highlight ? braunOrange : textPrimary)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundColor(textSecondary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .recessedSlot(cornerRadius: 7)
     }
 
     private func optionPillButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {

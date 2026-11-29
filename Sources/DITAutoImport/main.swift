@@ -65,7 +65,8 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             totalCapacityBytes: 64_000_000_000,
             files: [
                 SourceFile(relPath: "DCIM/DJI_001/DJI_20260404153000_0001_D.MP4", fileName: "DJI_20260404153000_0001_D.MP4", size: 18_000_000, mtime: Date(), category: .livephoto, shootDate: "20260404", isLivePrimaryMP4: true),
-                SourceFile(relPath: "DCIM/DJI_001/DJI_20260404153500_0002_D.MP4", fileName: "DJI_20260404153500_0002_D.MP4", size: 220_000_000, mtime: Date(), category: .dlog, shootDate: "20260404", isLivePrimaryMP4: false)
+                SourceFile(relPath: "DCIM/DJI_001/DJI_20260404153500_0002_D.MP4", fileName: "DJI_20260404153500_0002_D.MP4", size: 220_000_000, mtime: Date(), category: .dlog, shootDate: "20260404", isLivePrimaryMP4: false),
+                SourceFile(relPath: "DCIM/DJI_001/DJI_20260404154000_0003.JPG", fileName: "DJI_20260404154000_0003.JPG", size: 9_000_000, mtime: Date(), category: .jpg, shootDate: "20260404")
             ],
             skipped: [],
             warnings: [],
@@ -85,6 +86,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             totalCapacityBytes: 128_000_000_000,
             files: [
                 SourceFile(relPath: "DCIM/100CANON/IMG_0001.CR3", fileName: "IMG_0001.CR3", size: 48_000_000, mtime: Date(), category: .raw, shootDate: "20260924"),
+                SourceFile(relPath: "DCIM/100CANON/IMG_0001.JPG", fileName: "IMG_0001.JPG", size: 12_000_000, mtime: Date(), category: .jpg, shootDate: "20260924"),
                 SourceFile(relPath: "DCIM/100CANON/MVI_0002.MP4", fileName: "MVI_0002.MP4", size: 95_000_000, mtime: Date(), category: .clog, shootDate: "20260924")
             ],
             skipped: [],
@@ -115,7 +117,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
         ]
 
         let historySample = [
-            TaskHistoryEntry(timestamp: Date(), deviceName: "A机-R5", note: "阳朔漓江", resultText: "完成（256文件）+ 转码12个(ProRes 422 HQ)", status: .done)
+            TaskHistoryEntry(timestamp: Date(), deviceName: "A机-R5", note: "阳朔漓江", resultText: "完成（256文件）+ 照片LUT 18张", status: .done)
         ]
 
         let previewDestURL = URL(fileURLWithPath: "/Volumes/Archive_SSD/2026_Import", isDirectory: true)
@@ -129,12 +131,14 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             state.selectedScanPaths = ["/Volumes/POCKET4"]
             state.autoTranscodeOnImport = true
             state.importTranscodeCodec = .prores422HQ
-            state.importTranscodeColor = .dlogToLog3G10
+            state.importVideoGrading = ColorGradingConfig(enableCST: true, inputSpace: .djiDLogM, advancedOutputEnabled: false, outputSpace: .rec709)
+            state.autoPhotoLUTOnImport = true
+            state.importPhotoGrading = ColorGradingConfig(lutID: LUTLibrary.defaultBuiltInID, lutIntensity: 0.85)
             state.resumableJobs = resumableSample
             state.history = historySample
             if !renderSnapshot(state, to: target) { ok = false }
         } else {
-            // 1. Disconnected Product Carousel + Persistent Resumable Job + Right-Bottom Centered CTA
+            // 1. Disconnected Product Carousel + Persistent Resumable Job
             let s1 = AppState()
             s1.isSnapshotPreview = true
             s1.destURL = previewDestURL
@@ -143,7 +147,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s1.history = []
             if !renderSnapshot(s1, to: "\(target)/preview_tab1_disconnected.png") { ok = false }
 
-            // 2. Single Pocket 4 Connected (Green Cable!) + Video Transcode Option + Right-Bottom CTA
+            // 2. Single Pocket 4 Connected + Video Auto-Transcode (D-Log M -> Rec.709) + Photo LUT Export Prompt
             let s2 = AppState()
             s2.isSnapshotPreview = true
             s2.destURL = previewDestURL
@@ -153,13 +157,16 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s2.selectedScanPaths = ["/Volumes/POCKET4"]
             s2.autoTranscodeOnImport = true
             s2.importTranscodeCodec = .prores422HQ
-            s2.importTranscodeColor = .dlogToLog3G10
+            s2.importVideoGrading = ColorGradingConfig(enableCST: true, inputSpace: .djiDLogM, advancedOutputEnabled: false, outputSpace: .rec709)
+            s2.autoPhotoLUTOnImport = true
+            s2.importPhotoGrading = ColorGradingConfig(lutID: LUTLibrary.defaultBuiltInID, lutIntensity: 0.85)
+            s2.importPhotoLUTStrategy = .jpgOnly
             s2.resumableJobs = resumableSample
             s2.history = historySample
-            s2.statusMessage = "Pocket 4 已接入 · 检测到 2 个视频可同步转码"
+            s2.statusMessage = "Pocket 4 已接入 · 可同步视频转码与照片套 LUT"
             if !renderSnapshot(s2, to: "\(target)/preview_tab1_pocket4_connected.png") { ok = false }
 
-            // 3. Multiple Connected Devices (Exact count = 2)
+            // 3. Multiple Connected Devices
             let s3 = AppState()
             s3.isSnapshotPreview = true
             s3.destURL = previewDestURL
@@ -167,24 +174,30 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s3.noteText = "阳朔"
             s3.recognizedScans = [canonScan, pocketScan]
             s3.selectedScanPaths = ["/Volumes/CANON_DC", "/Volumes/POCKET4"]
-            s3.autoTranscodeOnImport = false
             s3.isJobRunning = true
             s3.currentStage = .verifying
-            s3.copiedCount = 4
-            s3.totalFiles = 4
-            s3.verifiedCount = 3
+            s3.copiedCount = 6
+            s3.totalFiles = 6
+            s3.verifiedCount = 4
             s3.liveTotal = 1
-            s3.statusMessage = "MD5 校验中：3/4"
+            s3.statusMessage = "MD5 校验中：4/6"
             s3.history = historySample
             if !renderSnapshot(s3, to: "\(target)/preview_tab1_multidevice.png") { ok = false }
 
-            // 4. Tab 2 Expanded ProRes + Log3G10 Transcode Workbench
+            // 4. Tab 2 CST (Sony S-Log3 -> Advanced: RED Log3G10 / RWG) + LUT Overlay
             let s4 = AppState()
             s4.isSnapshotPreview = true
             s4.activeTab = .transcode
             s4.selectedTranscodeCategory = .prores
             s4.transcodeOptions.selectCodecPreset(.prores422HQ)
-            s4.transcodeOptions.colorTransform = .slog3ToLog3G10
+            s4.transcodeOptions.grading = ColorGradingConfig(
+                enableCST: true,
+                inputSpace: .sonySLog3Cine,
+                advancedOutputEnabled: true,
+                outputSpace: .redLog3G10,
+                lutID: LUTLibrary.defaultBuiltInID,
+                lutIntensity: 0.65
+            )
             s4.transcodeItems = [
                 TranscodeQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/SONY_FX3/C0001.MP4"), fileSizeBytes: 2_450_000_000, status: .running, progress: 0.62),
                 TranscodeQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/POCKET4/DJI_20260404153500_0002_D.MP4"), fileSizeBytes: 420_000_000, status: .done, progress: 1.0),
@@ -192,10 +205,30 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             ]
             s4.isTranscoding = true
             s4.transcodeOverallProgress = 0.62
-            s4.transcodeOverallText = "[1/3] 正在转码 C0001.MP4 (ProRes 422 HQ · Log3G10)..."
+            s4.transcodeOverallText = "[1/3] 正在转码 C0001.MP4 (ProRes 422 HQ · S-Log3.Cine→Log3G10)..."
             s4.transcodeFPS = 96.4
             s4.transcodeETA = "00m18s"
             if !renderSnapshot(s4, to: "\(target)/preview_tab2_prores_log3g10.png") { ok = false }
+
+            // 5. Tab 3 LUT Studio & Batch Photo Grading
+            let s5 = AppState()
+            s5.isSnapshotPreview = true
+            s5.activeTab = .lutStudio
+            s5.photoLUTGrading = ColorGradingConfig(
+                enableCST: false,
+                lutID: LUTLibrary.defaultBuiltInID,
+                lutIntensity: 0.85
+            )
+            s5.photoLUTStrategy = .bothJPGAndRAW
+            s5.photoLUTItems = [
+                PhotoLUTQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/A6700/DCIM/DSC00001.JPG"), fileSizeBytes: 14_200_000, status: .done),
+                PhotoLUTQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/A6700/DCIM/DSC00001.ARW"), fileSizeBytes: 54_800_000, status: .running),
+                PhotoLUTQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/CANON_DC/DCIM/IMG_0002.CR3"), fileSizeBytes: 49_300_000, status: .pending)
+            ]
+            s5.isProcessingPhotos = true
+            s5.photoLUTProgress = 0.50
+            s5.photoLUTStatusText = "[2/3] 正在解 RAW 并套用 Kodak 2383 暖调胶片 (85%)..."
+            if !renderSnapshot(s5, to: "\(target)/preview_tab3_lut_studio.png") { ok = false }
         }
     }
 
