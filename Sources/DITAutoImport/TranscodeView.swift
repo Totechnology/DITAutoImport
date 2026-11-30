@@ -6,15 +6,15 @@ struct TranscodeView: View {
     @ObservedObject var state: AppState
     @State private var isDropTargeted = false
 
-    private let windowBg = Color(red: 0.957, green: 0.953, blue: 0.937)      // #F4F3EF
-    private let dividerLine = Color(red: 0.875, green: 0.867, blue: 0.843)   // #DFDDD7
-    private let slotFill = Color(red: 0.925, green: 0.918, blue: 0.898)      // #ECEAE5
-    private let cardFill = Color(red: 0.980, green: 0.976, blue: 0.965)      // #FAF9F6
-    private let textPrimary = Color(red: 0.114, green: 0.114, blue: 0.122)   // #1D1D1F
-    private let textSecondary = Color(red: 0.44, green: 0.43, blue: 0.40)    // #706E67
-    private let braunOrange = Color(red: 0.878, green: 0.337, blue: 0.106)   // #E0561B
-    private let statusGreen = Color(red: 0.13, green: 0.65, blue: 0.34)
-    private let alertRed = Color(red: 0.85, green: 0.22, blue: 0.16)
+    private let windowBg = BraunTheme.windowBg
+    private let dividerLine = BraunTheme.borderLight
+    private let slotFill = BraunTheme.slotFill
+    private let cardFill = BraunTheme.cardFill
+    private let textPrimary = BraunTheme.textPrimary
+    private let textSecondary = BraunTheme.textSecondary
+    private let braunOrange = BraunTheme.braunOrange
+    private let statusGreen = BraunTheme.statusGreen
+    private let alertRed = BraunTheme.alertRed
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -29,7 +29,7 @@ struct TranscodeView: View {
 
             settingsColumn
                 .padding(20)
-                .frame(width: 428)
+                .frame(width: 432)
                 .frame(maxHeight: .infinity, alignment: .top)
         }
     }
@@ -39,7 +39,7 @@ struct TranscodeView: View {
     private var queueColumn: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text("待转码视频队列")
+                Text("待还原转码视频队列")
                     .font(DITFont.semibold(14))
                     .foregroundColor(textPrimary)
 
@@ -80,18 +80,18 @@ struct TranscodeView: View {
                                 .font(.system(size: 22, weight: .medium))
                                 .foregroundColor(braunOrange)
                         }
-                        Text("拖拽视频文件或目录到此处")
+                        Text("拖拽需要格式转码或技术还原的视频到此")
                             .font(DITFont.medium(14))
                             .foregroundColor(textPrimary)
-                        Text("支持 ProRes 422~4444 XQ · RED Log3G10 / S-Log3 / D-Log · DNxHR · AV1")
+                        Text("专注 ProRes / DNxHR / H.265 编码与 Log → Rec.709 / 中间片色彩空间转换 (CST)")
                             .font(DITFont.regular(11.5))
                             .foregroundColor(textSecondary)
                             .multilineTextAlignment(.center)
                     }
                     .padding(24)
-                } else if state.transcodeItems.count <= 5 {
+                } else if state.isSnapshotPreview || state.transcodeItems.count <= 5 {
                     VStack(spacing: 8) {
-                        ForEach(state.transcodeItems) { item in
+                        ForEach(state.transcodeItems.prefix(5)) { item in
                             queueRow(item)
                         }
                         Spacer(minLength: 0)
@@ -109,9 +109,15 @@ struct TranscodeView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleDrop(providers: providers)
-            }
+            .background(
+                Group {
+                    if !state.isSnapshotPreview {
+                        Color.clear.onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+                            handleDrop(providers: providers)
+                        }
+                    }
+                }
+            )
         }
     }
 
@@ -181,25 +187,17 @@ struct TranscodeView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(cardFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(dividerLine, lineWidth: 1)
-                )
-        )
-        .shadow(color: Color.black.opacity(0.04), radius: 2, y: 1)
+        .ceramicCard(cornerRadius: 9)
     }
 
-    // MARK: - Right Column: ProRes / Log3G10 / HandBrake Parameters
+    // MARK: - Right Column: Technical Transcode & CST Restoration Controls
 
     private var settingsColumn: some View {
         VStack(alignment: .leading, spacing: 11) {
             engineStatusCard
             parametersPanel
             progressPanel
-            Spacer(minLength: 2)
+            Spacer(minLength: 0)
             actionButtons
         }
     }
@@ -210,9 +208,9 @@ struct TranscodeView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(braunOrange.opacity(0.12))
-                    .frame(width: 34, height: 34)
-                Image(systemName: "film")
-                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 32, height: 32)
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(braunOrange)
             }
 
@@ -221,8 +219,8 @@ struct TranscodeView: View {
                     .font(DITFont.semibold(12.5))
                     .foregroundColor(textPrimary)
                     .lineLimit(1)
-                Text("支持 ProRes 422~4444 XQ (.mov) · RED Log3G10 / RWG · DNxHR")
-                    .font(DITFont.regular(11))
+                Text("纯净技术还原体系 · 全厂商 Log → Rec.709 / 电影工业中间色域")
+                    .font(DITFont.regular(10.5))
                     .foregroundColor(textSecondary)
                     .lineLimit(1)
             }
@@ -233,170 +231,224 @@ struct TranscodeView: View {
                 .fill((state.transcodeOptions.codecPreset.isProRes || hbReady) ? statusGreen : alertRed)
                 .frame(width: 8, height: 8)
         }
-        .padding(11)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(cardFill)
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
-        )
-        .shadow(color: Color.black.opacity(0.05), radius: 3, y: 1)
+        .padding(10)
+        .ceramicCard(cornerRadius: 10)
     }
 
     private var parametersPanel: some View {
         let categoryPresets = TranscodeCodecPreset.presets(in: state.selectedTranscodeCategory)
+        let codecOptions = categoryPresets.map {
+            BraunDropdownOption(value: $0, title: $0.displayName, badge: $0.defaultContainer.displayName)
+        }
+
         let allowedContainers = state.transcodeOptions.codecPreset.supportedContainers
+        let resolutionOptions = TranscodeResolutionCap.allCases.map {
+            BraunDropdownOption(value: $0, title: $0.displayName)
+        }
+
+        // CST Input Sections (nil = keep original color, non-nil = vendor Log profiles)
+        let inputColorSelection: ColorSpaceProfile? = state.transcodeOptions.grading.enableCST
+            ? state.transcodeOptions.grading.inputSpace
+            : nil
+        let inputColorLabel = inputColorSelection?.displayName ?? "保持原片色彩 (不转换)"
+
+        var cstInputSections: [BraunDropdownSection<ColorSpaceProfile?>] = [
+            BraunDropdownSection(
+                id: "bypass",
+                title: "不转换",
+                options: [
+                    BraunDropdownOption<ColorSpaceProfile?>(value: nil, title: "保持原片色彩 (仅转封装/编码)")
+                ]
+            )
+        ]
+        for group in ColorSpaceVendorGroup.allCases {
+            let profiles = ColorSpaceProfile.profiles(in: group)
+            cstInputSections.append(
+                BraunDropdownSection(
+                    id: group.id,
+                    title: group.displayName,
+                    options: profiles.map {
+                        BraunDropdownOption<ColorSpaceProfile?>(value: $0, title: $0.displayName, badge: $0.shortBadge)
+                    }
+                )
+            )
+        }
+
+        let advOutputOptions = ColorSpaceProfile.advancedOutputProfiles.map {
+            BraunDropdownOption(value: $0, title: $0.displayName, badge: $0.shortBadge)
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
-            // 1. Segmented Codec Category Tabs
-            HStack(spacing: 5) {
-                ForEach(TranscodeCategory.allCases) { cat in
-                    let active = (state.selectedTranscodeCategory == cat)
-                    Button(action: {
-                        if !state.isTranscoding {
-                            state.selectTranscodeCategory(cat)
-                        }
-                    }) {
-                        Text(cat.displayName)
-                            .font(active ? DITFont.semibold(11) : DITFont.medium(11))
-                            .foregroundColor(active ? .white : textPrimary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(active ? braunOrange : cardFill)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(active ? braunOrange : dividerLine, lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(state.isTranscoding)
+            // 1. Codec Category Tray
+            BraunSegmentedControl(
+                items: TranscodeCategory.allCases.map { BraunSegmentItem(value: $0, title: $0.displayName) },
+                selection: state.selectedTranscodeCategory,
+                style: .equalWidthTray,
+                isDisabled: state.isTranscoding
+            ) { cat in
+                state.selectTranscodeCategory(cat)
+            }
+
+            // 2. Target Codec Dropdown
+            formRow(title: "目标编码") {
+                BraunDropdown(
+                    displayValue: state.transcodeOptions.codecPreset.displayName,
+                    selection: state.transcodeOptions.codecPreset,
+                    options: codecOptions,
+                    style: .formField,
+                    isDisabled: state.isTranscoding,
+                    isSnapshotPreview: state.isSnapshotPreview,
+                    popoverWidth: 315
+                ) { preset in
+                    state.selectTranscodeCodec(preset)
                 }
             }
 
-            // 2. Codec Preset Selector
-            braunMenuRow(title: "目标编码", value: state.transcodeOptions.codecPreset.displayName) {
-                ForEach(categoryPresets) { preset in
-                    Button(preset.displayName) {
-                        state.selectTranscodeCodec(preset)
-                    }
-                }
-            }
-
-            // 3. Color Space / Log3G10 Selector
-            braunMenuRow(title: "色彩 / Log3G10", value: state.transcodeOptions.colorTransform.displayName) {
-                ForEach(ColorSpaceTransform.allCases) { transform in
-                    Button(transform.displayName) {
-                        state.transcodeOptions.colorTransform = transform
-                        if transform == .customCubeLUT && state.transcodeOptions.customLUTURL == nil {
-                            state.onPickCustomLUT?()
-                        }
+            // 3. Technical Color Space Restoration (CST only — zero LUT clutter)
+            formRow(title: "输入色彩") {
+                BraunDropdown(
+                    displayValue: inputColorLabel,
+                    selection: inputColorSelection,
+                    sections: cstInputSections,
+                    style: .formField,
+                    isDisabled: state.isTranscoding,
+                    isSnapshotPreview: state.isSnapshotPreview,
+                    popoverWidth: 315
+                ) { picked in
+                    if let prof = picked {
+                        state.transcodeOptions.grading.enableCST = true
+                        state.transcodeOptions.grading.inputSpace = prof
+                    } else {
+                        state.transcodeOptions.grading.enableCST = false
                     }
                 }
             }
 
-            if state.transcodeOptions.colorTransform == .customCubeLUT {
+            if state.transcodeOptions.grading.enableCST {
                 HStack(spacing: 8) {
-                    Text("3D LUT")
+                    Text("输出空间")
                         .font(DITFont.medium(12))
                         .foregroundColor(textSecondary)
-                    Text(state.transcodeOptions.customLUTURL?.lastPathComponent ?? "未选择 .cube 文件")
-                        .font(DITFont.regular(11.5))
-                        .foregroundColor(state.transcodeOptions.customLUTURL == nil ? alertRed : textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    NanoButton("选择 .cube", variant: .secondary, isEnabled: !state.isTranscoding) {
-                        state.onPickCustomLUT?()
-                    }
-                }
-            }
+                        .frame(width: 82, alignment: .leading)
 
-            // 4. Container Pills
-            HStack {
-                Text("封装格式")
-                    .font(DITFont.medium(12.5))
-                    .foregroundColor(textSecondary)
-                Spacer()
-                HStack(spacing: 6) {
-                    ForEach(allowedContainers) { container in
-                        let selected = (state.transcodeOptions.format == container)
-                        Button(action: {
-                            if !state.isTranscoding { state.transcodeOptions.format = container }
-                        }) {
-                            Text(container.displayName)
-                                .font(selected ? DITFont.semibold(11.5) : DITFont.regular(11.5))
-                                .foregroundColor(selected ? .white : textPrimary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 5)
-                                .background(selected ? braunOrange : cardFill)
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(selected ? braunOrange : dividerLine, lineWidth: 1)
-                                )
+                    if state.transcodeOptions.grading.advancedOutputEnabled {
+                        BraunDropdown(
+                            displayValue: state.transcodeOptions.grading.outputSpace.displayName,
+                            selection: state.transcodeOptions.grading.outputSpace,
+                            options: advOutputOptions,
+                            style: .formField,
+                            isDisabled: state.isTranscoding,
+                            isSnapshotPreview: state.isSnapshotPreview,
+                            popoverWidth: 285
+                        ) { outSpace in
+                            state.transcodeOptions.grading.outputSpace = outSpace
                         }
-                        .buttonStyle(.plain)
+                    } else {
+                        HStack(spacing: 5) {
+                            Circle().fill(statusGreen).frame(width: 6, height: 6)
+                            Text("Rec.709 (标准监看还原)")
+                                .font(DITFont.medium(11.5))
+                                .foregroundColor(textPrimary)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(cardFill)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
                     }
-                }
-            }
 
-            // 5. Resolution Cap
-            braunMenuRow(title: "分辨率上限", value: state.transcodeOptions.maxResolution.displayName) {
-                ForEach(TranscodeResolutionCap.allCases) { cap in
-                    Button(cap.displayName) {
-                        state.transcodeOptions.maxResolution = cap
-                    }
-                }
-            }
-
-            // 6. Conditional Quality Control (Broadcast profile vs RF pills)
-            if state.transcodeOptions.codecPreset.usesQualityRF {
-                HStack {
-                    Text("画质 RF")
-                        .font(DITFont.medium(12.5))
-                        .foregroundColor(textSecondary)
-                    Spacer()
-                    HStack(spacing: 5) {
-                        ForEach([18, 20, 22, 24, 26], id: \.self) { rf in
-                            let active = (state.transcodeOptions.qualityRF == rf)
-                            Button(action: {
-                                if !state.isTranscoding { state.transcodeOptions.qualityRF = rf }
-                            }) {
-                                Text("RF \(rf)")
-                                    .font(active ? DITFont.semibold(11) : DITFont.regular(11))
-                                    .foregroundColor(active ? .white : textPrimary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(active ? braunOrange : cardFill)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .strokeBorder(active ? braunOrange : dividerLine, lineWidth: 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
+                    BraunCheckToggle(
+                        title: "进阶",
+                        isOn: state.transcodeOptions.grading.advancedOutputEnabled,
+                        isDisabled: state.isTranscoding
+                    ) {
+                        state.transcodeOptions.grading.advancedOutputEnabled.toggle()
+                        if state.transcodeOptions.grading.advancedOutputEnabled &&
+                            state.transcodeOptions.grading.outputSpace == .rec709 {
+                            state.transcodeOptions.grading.outputSpace = .redLog3G10
                         }
                     }
                 }
             } else {
                 HStack(spacing: 6) {
-                    Circle().fill(statusGreen).frame(width: 6, height: 6)
-                    Text(state.transcodeOptions.codecPreset.qualityDescription)
-                        .font(DITFont.regular(11))
+                    Circle().fill(Color(red: 0.72, green: 0.71, blue: 0.68)).frame(width: 6, height: 6)
+                    Text("需要风格调色请前往左侧「风格染色」；此页仅做格式与技术色彩还原")
+                        .font(DITFont.regular(10.5))
                         .foregroundColor(textSecondary)
                         .lineLimit(1)
                     Spacer()
                 }
-                .padding(.vertical, 2)
             }
 
-            // 7. Output Dir
+            // 4. Container + Resolution Row
+            HStack(spacing: 8) {
+                Text("封装 / 分辨率")
+                    .font(DITFont.medium(12))
+                    .foregroundColor(textSecondary)
+                    .frame(width: 82, alignment: .leading)
+
+                BraunSegmentedControl(
+                    items: allowedContainers.map { BraunSegmentItem(value: $0, title: $0.displayName) },
+                    selection: state.transcodeOptions.format,
+                    style: .compactPills,
+                    isDisabled: state.isTranscoding
+                ) { container in
+                    state.transcodeOptions.format = container
+                }
+
+                Spacer(minLength: 4)
+
+                BraunDropdown(
+                    displayValue: state.transcodeOptions.maxResolution.displayName,
+                    selection: state.transcodeOptions.maxResolution,
+                    options: resolutionOptions,
+                    style: .formField,
+                    isDisabled: state.isTranscoding,
+                    isSnapshotPreview: state.isSnapshotPreview,
+                    popoverWidth: 215
+                ) { cap in
+                    state.transcodeOptions.maxResolution = cap
+                }
+            }
+
+            // 5. Conditional Quality Control
+            if state.transcodeOptions.codecPreset.usesQualityRF {
+                HStack {
+                    Text("画质 RF")
+                        .font(DITFont.medium(12))
+                        .foregroundColor(textSecondary)
+                        .frame(width: 82, alignment: .leading)
+
+                    BraunSegmentedControl(
+                        items: [18, 20, 22, 24, 26].map { BraunSegmentItem(value: $0, title: "RF \($0)") },
+                        selection: state.transcodeOptions.qualityRF,
+                        style: .compactPills,
+                        isDisabled: state.isTranscoding
+                    ) { rf in
+                        state.transcodeOptions.qualityRF = rf
+                    }
+                    Spacer()
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Circle().fill(statusGreen).frame(width: 6, height: 6)
+                    Text(state.transcodeOptions.codecPreset.qualityDescription)
+                        .font(DITFont.regular(10.5))
+                        .foregroundColor(textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+            }
+
+            // 6. Output Dir
             HStack(spacing: 8) {
                 Text("导出目录")
-                    .font(DITFont.medium(12.5))
+                    .font(DITFont.medium(12))
                     .foregroundColor(textSecondary)
                 Text(state.isSnapshotPreview ? "~/Desktop/DIT-Transcode" : state.transcodeOptions.outputDir.path)
-                    .font(DITFont.regular(11.5))
+                    .font(DITFont.regular(11))
                     .foregroundColor(textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -409,73 +461,22 @@ struct TranscodeView: View {
                 }
             }
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(slotFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(colors: [Color(red: 0.80, green: 0.785, blue: 0.75), Color.white.opacity(0.95)], startPoint: .topLeading, endPoint: .bottomTrailing),
-                            lineWidth: 1
-                        )
-                )
-        )
+        .padding(13)
+        .recessedSlot(cornerRadius: 11)
     }
 
-    private func braunMenuRow<MenuContent: View>(title: String, value: String, @ViewBuilder menuContent: () -> MenuContent) -> some View {
-        HStack(spacing: 10) {
+    private func formRow<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 8) {
             Text(title)
-                .font(DITFont.medium(12.5))
+                .font(DITFont.medium(12))
                 .foregroundColor(textSecondary)
-                .frame(width: 92, alignment: .leading)
-
-            if state.isSnapshotPreview {
-                HStack {
-                    Text(value)
-                        .font(DITFont.medium(12))
-                        .foregroundColor(textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(textSecondary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(cardFill)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
-            } else {
-                Menu {
-                    menuContent()
-                } label: {
-                    HStack {
-                        Text(value)
-                            .font(DITFont.medium(12))
-                            .foregroundColor(textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(textSecondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(cardFill)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
-                }
-                .menuStyle(.borderlessButton)
-                .disabled(state.isTranscoding)
-            }
+                .frame(width: 82, alignment: .leading)
+            content()
         }
     }
 
     private var progressPanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text(state.transcodeOverallText)
                     .font(DITFont.regular(11.5))
@@ -496,7 +497,7 @@ struct TranscodeView: View {
                         .animation(.easeOut(duration: 0.2), value: state.transcodeOverallProgress)
                 }
             }
-            .frame(height: 9)
+            .frame(height: 8)
 
             if let fps = state.transcodeFPS {
                 HStack {
@@ -512,7 +513,7 @@ struct TranscodeView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(11)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(windowBg)
@@ -529,7 +530,13 @@ struct TranscodeView: View {
                 }
                 .frame(width: 240)
             } else {
-                NanoButton("开始转码导出", systemImage: "play.fill", variant: .primary, isEnabled: state.canStartTranscode, fullWidth: true) {
+                NanoButton(
+                    state.isTranscodeRerun ? "重新转码导出" : "开始转码还原",
+                    systemImage: state.isTranscodeRerun ? "arrow.clockwise" : "play.fill",
+                    variant: .primary,
+                    isEnabled: state.canStartTranscode,
+                    fullWidth: true
+                ) {
                     state.onStartTranscode?()
                 }
                 .frame(width: 268)
