@@ -335,21 +335,27 @@ public final class LUTLibrary: @unchecked Sendable {
         let dim = 33
         let count = dim * dim * dim * 4
         var floats = [Float](repeating: 1.0, count: count)
-
         let inv = 1.0 / Double(dim - 1)
-        var offset = 0
-        for bIdx in 0..<dim {
-            let b = Double(bIdx) * inv
-            for gIdx in 0..<dim {
-                let g = Double(gIdx) * inv
-                for rIdx in 0..<dim {
-                    let r = Double(rIdx) * inv
-                    let (or, og, ob) = evaluateBuiltIn(id: id, r: r, g: g, b: b)
-                    floats[offset] = Float(min(1.0, max(0.0, or)))
-                    floats[offset + 1] = Float(min(1.0, max(0.0, og)))
-                    floats[offset + 2] = Float(min(1.0, max(0.0, ob)))
-                    floats[offset + 3] = 1.0
-                    offset += 4
+        let planeStride = dim * dim * 4
+
+        floats.withUnsafeMutableBufferPointer { buf in
+            guard let basePtr = buf.baseAddress else { return }
+            let rawAddress = UInt(bitPattern: basePtr)
+            DispatchQueue.concurrentPerform(iterations: dim) { bIdx in
+                let ptr = UnsafeMutablePointer<Float>(bitPattern: rawAddress)!
+                let b = Double(bIdx) * inv
+                var offset = bIdx * planeStride
+                for gIdx in 0..<dim {
+                    let g = Double(gIdx) * inv
+                    for rIdx in 0..<dim {
+                        let r = Double(rIdx) * inv
+                        let (or, og, ob) = evaluateBuiltIn(id: id, r: r, g: g, b: b)
+                        ptr[offset] = Float(min(1.0, max(0.0, or)))
+                        ptr[offset + 1] = Float(min(1.0, max(0.0, og)))
+                        ptr[offset + 2] = Float(min(1.0, max(0.0, ob)))
+                        ptr[offset + 3] = 1.0
+                        offset += 4
+                    }
                 }
             }
         }

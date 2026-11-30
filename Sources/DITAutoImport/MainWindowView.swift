@@ -20,6 +20,7 @@ private let showcaseProducts: [ProductShowcaseItem] = [
 
 struct MainWindowView: View {
     @ObservedObject var state: AppState
+    @StateObject private var dropdownManager = BraunDropdownManager()
     @State private var carouselIndex: Int = 0
 
     private let carouselTimer = Timer.publish(every: 3.5, on: .main, in: .common).autoconnect()
@@ -80,6 +81,7 @@ struct MainWindowView: View {
                 )
             }
         }
+        .braunDropdownHost(manager: dropdownManager)
         .frame(minWidth: 1140, minHeight: 720)
         .preferredColorScheme(.light)
         .sheet(item: $state.renamingScan) { scan in
@@ -87,6 +89,9 @@ struct MainWindowView: View {
         }
         .sheet(isPresented: $state.showImportModeSheet) {
             ImportVideoModeSheet(state: state)
+        }
+        .onChange(of: state.activeTab) { _ in
+            dropdownManager.dismiss()
         }
         .onReceive(carouselTimer) { _ in
             if state.recognizedScans.isEmpty && state.activeTab == .ditImport {
@@ -97,7 +102,7 @@ struct MainWindowView: View {
         }
     }
 
-    // MARK: - Top Brand Header (Centered AppIcon + Left Braun Industrial UI + Right Calligraphic App Name)
+    // MARK: - Top Brand Header (Centered AppIcon + Left Braun Gauge & Metal Badge + Right Calligraphic App Name)
 
     private var topBrandHeader: some View {
         let isConnected = !state.recognizedScans.isEmpty
@@ -105,38 +110,38 @@ struct MainWindowView: View {
             if !isConnected { return alertRed }
             return state.isJobRunning ? braunOrange : statusGreen
         }()
+        let hwBadge = HardwareAccelerator.shared.capabilities.shortBadge
 
         return ZStack {
-            // Left Braun Industrial Calibration UI + Right Calligraphic Brand Title
+            if !state.isSnapshotPreview {
+                WindowDragHandleView()
+            }
+
             HStack(spacing: 0) {
-                // Left Wing: Braun Precision Industrial UI Motif
-                HStack(spacing: 12) {
-                    // Tactile Braun 3-dot optical calibration gauge
-                    HStack(spacing: 5) {
-                        Circle().fill(braunOrange).frame(width: 7, height: 7)
-                        Circle().fill(textPrimary.opacity(0.75)).frame(width: 7, height: 7)
-                        Circle().fill(statusGreen).frame(width: 7, height: 7)
+                // Left Wing: Clean Braun Vertical Precision Ticks (no duplicate traffic-light dots!) + Metal GPU Badge + Status
+                HStack(spacing: 11) {
+                    HStack(spacing: 2.5) {
+                        RoundedRectangle(cornerRadius: 1).fill(braunOrange).frame(width: 2.5, height: 14)
+                        RoundedRectangle(cornerRadius: 1).fill(textPrimary.opacity(0.45)).frame(width: 2.5, height: 10)
+                        RoundedRectangle(cornerRadius: 1).fill(textPrimary.opacity(0.22)).frame(width: 2.5, height: 14)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .recessedSlot(cornerRadius: 8)
+                    .padding(.vertical, 2)
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text("BRAUN · PRECISION DIT")
                             .font(DITFont.bold(10.5))
                             .tracking(0.9)
                             .foregroundColor(textPrimary)
-                        Text("SOURCE READ-ONLY ARCHIVE SYSTEM")
-                            .font(DITFont.regular(9))
-                            .tracking(0.6)
-                            .foregroundColor(textSecondary)
+                        Text(hwBadge)
+                            .font(DITFont.medium(9.5))
+                            .foregroundColor(braunOrange)
                     }
 
                     // Live Link Status Capsule
                     HStack(spacing: 5) {
                         Circle()
                             .fill(linkColor)
-                            .frame(width: 7, height: 7)
+                            .frame(width: 6.5, height: 6.5)
                             .shadow(color: linkColor.opacity(0.45), radius: 3)
                         Text(isConnected ? "已接入 \(state.recognizedScans.count) 台设备" : "待机 · 未连卡")
                             .font(DITFont.medium(10.5))
@@ -148,6 +153,7 @@ struct MainWindowView: View {
                     .clipShape(Capsule())
                     .overlay(Capsule().strokeBorder(dividerLine, lineWidth: 1))
                 }
+                .allowsHitTesting(false)
 
                 Spacer()
 
@@ -164,6 +170,7 @@ struct MainWindowView: View {
                         .frame(width: 6, height: 6)
                         .offset(y: 4)
                 }
+                .allowsHitTesting(false)
             }
             .padding(.horizontal, 20)
 
@@ -183,6 +190,7 @@ struct MainWindowView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
                         .shadow(color: Color.black.opacity(0.16), radius: 3, y: 1.5)
                 }
+                .allowsHitTesting(false)
             }
         }
         .frame(height: 56)
@@ -1359,6 +1367,7 @@ private struct RenameDeviceSheet: View {
 struct ImportVideoModeSheet: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var sheetDropdownManager = BraunDropdownManager()
 
     private let windowBg = BraunTheme.windowBg
     private let cardBg = BraunTheme.cardFill
@@ -1538,7 +1547,9 @@ struct ImportVideoModeSheet: View {
         }
         .padding(22)
         .frame(width: 530)
+        .frame(minHeight: 445)
         .background(windowBg)
+        .braunDropdownHost(manager: sheetDropdownManager)
         .preferredColorScheme(.light)
     }
 
@@ -1588,5 +1599,21 @@ struct ImportVideoModeSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Top-Header Only Window Drag Surface
+
+private struct WindowDragHandleView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        DraggableAreaNSView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DraggableAreaNSView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
     }
 }

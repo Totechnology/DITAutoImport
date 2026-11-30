@@ -972,6 +972,7 @@ private struct InteractiveLUTCompareCanvas: View {
                 .strokeBorder(dividerColor, lineWidth: 1)
         )
         .contentShape(Rectangle())
+        .drawingGroup(opaque: false, colorMode: .nonLinear)
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in

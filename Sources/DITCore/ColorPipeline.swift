@@ -1,6 +1,7 @@
 import Foundation
 import CoreImage
 import CoreGraphics
+import Accelerate
 
 public enum ColorSpaceVendorGroup: String, CaseIterable, Codable, Identifiable, Sendable {
     case standard
@@ -992,32 +993,58 @@ public enum ColorPipeline {
         return cube
     }
 
+    private static let identityCubeLock = NSLock()
+    private static var identityCubeCache: [Int: [Float]] = [:]
+
+    private static func identityFloats(dimension dim: Int) -> [Float] {
+        identityCubeLock.lock()
+        if let cached = identityCubeCache[dim] {
+            identityCubeLock.unlock()
+            return cached
+        }
+        identityCubeLock.unlock()
+
+        let count = dim * dim * dim
+        var buf = [Float](repeating: 1.0, count: count * 4)
+        let denom = Float(max(1, dim - 1))
+        for bIdx in 0..<dim {
+            let idB = Float(bIdx) / denom
+            for gIdx in 0..<dim {
+                let idG = Float(gIdx) / denom
+                for rIdx in 0..<dim {
+                    let idR = Float(rIdx) / denom
+                    let idx = (bIdx * dim * dim + gIdx * dim + rIdx) * 4
+                    buf[idx] = idR
+                    buf[idx + 1] = idG
+                    buf[idx + 2] = idB
+                    buf[idx + 3] = 1.0
+                }
+            }
+        }
+        identityCubeLock.lock()
+        identityCubeCache[dim] = buf
+        identityCubeLock.unlock()
+        return buf
+    }
+
     public static func blendCubeWithIdentity(_ cube: ColorCubeData, intensity: Double) -> ColorCubeData {
-        let alpha = Float(min(1.0, max(0.0, intensity)))
+        var alpha = Float(min(1.0, max(0.0, intensity)))
         if alpha >= 0.999 { return cube }
 
         let dim = cube.dimension
-        let count = dim * dim * dim
-        var outFloats = [Float](repeating: 0, count: count * 4)
+        let floatCount = dim * dim * dim * 4
+        let idFloats = identityFloats(dimension: dim)
+        var outFloats = [Float](repeating: 1.0, count: floatCount)
 
         cube.data.withUnsafeBytes { raw in
             let src = raw.bindMemory(to: Float.self)
-            guard src.count >= count * 4 else { return }
-
-            for bIdx in 0..<dim {
-                let idB = Float(bIdx) / Float(dim - 1)
-                for gIdx in 0..<dim {
-                    let idG = Float(gIdx) / Float(dim - 1)
-                    for rIdx in 0..<dim {
-                        let idR = Float(rIdx) / Float(dim - 1)
-                        let idx = (bIdx * dim * dim + gIdx * dim + rIdx) * 4
-
-                        outFloats[idx]     = idR + (src[idx]     - idR) * alpha
-                        outFloats[idx + 1] = idG + (src[idx + 1] - idG) * alpha
-                        outFloats[idx + 2] = idB + (src[idx + 2] - idB) * alpha
-                        outFloats[idx + 3] = 1.0
-                    }
-                }
+            guard let srcPtr = src.baseAddress, src.count >= floatCount else { return }
+            var diff = [Float](repeating: 0.0, count: floatCount)
+            // vDSP_vsub computes C = B - A (srcPtr - idPtr), then vDSP_vsma computes alpha * diff + idPtr
+            idFloats.withUnsafeBufferPointer { idBuf in
+                guard let idPtr = idBuf.baseAddress else { return }
+                vDSP_vsub(idPtr, 1, srcPtr, 1, &diff, 1, vDSP_Length(floatCount))
+                vDSP_vsma(diff, 1, &alpha, idPtr, 1, &outFloats, 1, vDSP_Length(floatCount))
             }
         }
 

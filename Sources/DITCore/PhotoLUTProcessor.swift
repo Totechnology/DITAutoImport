@@ -101,18 +101,6 @@ public enum PhotoLUTError: Error, LocalizedError {
 }
 
 public enum PhotoLUTProcessor {
-    private static let sharedPreviewCIContext: CIContext = {
-        let opts: [CIContextOption: Any] = [
-            .workingColorSpace: NSNull(),
-            .outputColorSpace: NSNull(),
-            .cacheIntermediates: false
-        ]
-        if let mtl = MTLCreateSystemDefaultDevice() {
-            return CIContext(mtlDevice: mtl, options: opts)
-        }
-        return CIContext(options: opts)
-    }()
-
     private static let rawExtensions: Set<String> = [
         "ARW", "CR3", "CR2", "RAF", "RW2", "DNG", "NEF", "ORF", "PEF", "SRW"
     ]
@@ -160,13 +148,8 @@ public enum PhotoLUTProcessor {
         let filters = try ColorPipeline.makeFilters(grading: options.grading, lutLibrary: lutLibrary)
         let graded = ColorPipeline.apply(filters: filters, to: inputImage)
 
-        let ciContext = CIContext(options: [
-            .workingColorSpace: NSNull(),
-            .outputColorSpace: NSNull()
-        ])
-
         guard let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let outCG = ciContext.createCGImage(graded, from: inputImage.extent, format: .RGBA8, colorSpace: srgbSpace) else {
+              let outCG = HardwareAccelerator.shared.metalCIContext.createCGImage(graded, from: inputImage.extent, format: .RGBA8, colorSpace: srgbSpace) else {
             throw PhotoLUTError.destinationWriteFailed("无法渲染输出像素缓冲")
         }
 
@@ -234,7 +217,25 @@ public enum PhotoLUTProcessor {
                 return loaded
             }
         }
+        if !isVideo, let sampleURL = locateDefaultLUTSamplePhoto(),
+           let sampleThumb = loadThumbnailCGImage(from: sampleURL, maxDimension: maxDimension) {
+            return sampleThumb
+        }
         return makeCalibrationSampleCGImage(width: 840, height: 520)
+    }
+
+    public static func locateDefaultLUTSamplePhoto() -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let resURL = Bundle.main.resourceURL {
+            candidates.append(resURL.appendingPathComponent("Assets/lut_sample_photo.png"))
+        }
+        let execDir = URL(fileURLWithPath: CommandLine.arguments.first ?? "").deletingLastPathComponent()
+        candidates.append(execDir.appendingPathComponent("Resources/Assets/lut_sample_photo.png"))
+        candidates.append(execDir.appendingPathComponent("../Resources/Assets/lut_sample_photo.png").standardizedFileURL)
+        candidates.append(URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+            .appendingPathComponent("Resources/Assets/lut_sample_photo.png"))
+        return candidates.first { fm.fileExists(atPath: $0.path) }
     }
 
     /// Renders 100% LUT onto an already-decoded preview CGImage using the shared Metal CIContext (< 5ms).
@@ -261,7 +262,7 @@ public enum PhotoLUTProcessor {
         let filters = (try? ColorPipeline.makeFilters(grading: grading, lutLibrary: lutLibrary)) ?? []
         let gradedCI = ColorPipeline.apply(filters: filters, to: baseCI)
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        let afterCG = sharedPreviewCIContext.createCGImage(gradedCI, from: baseCI.extent, format: .RGBA8, colorSpace: srgb) ?? baseCGImage
+        let afterCG = HardwareAccelerator.shared.metalCIContext.createCGImage(gradedCI, from: baseCI.extent, format: .RGBA8, colorSpace: srgb) ?? baseCGImage
         return (baseCGImage, afterCG)
     }
 
@@ -310,7 +311,7 @@ public enum PhotoLUTProcessor {
     private static func normalizeCGImageToSRGB(_ cg: CGImage) -> CGImage? {
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
         let ci = CIImage(cgImage: cg)
-        return sharedPreviewCIContext.createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: srgb)
+        return HardwareAccelerator.shared.metalCIContext.createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: srgb)
     }
 
     private static func loadThumbnailCGImage(from url: URL, maxDimension: CGFloat) -> CGImage? {
@@ -337,8 +338,7 @@ public enum PhotoLUTProcessor {
                 let scale = maxSide > maxDimension ? (maxDimension / maxSide) : 1.0
                 let scaled = scale < 0.999 ? rawOut.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : rawOut
                 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-                let ctx = CIContext(options: nil)
-                return ctx.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: srgb)
+                return HardwareAccelerator.shared.metalCIContext.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: srgb)
             }
         }
 
@@ -349,12 +349,12 @@ public enum PhotoLUTProcessor {
         let scale = maxSide > maxDimension ? (maxDimension / maxSide) : 1.0
         let scaled = scale < 0.999 ? full.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : full
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        return sharedPreviewCIContext.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: srgb)
+        return HardwareAccelerator.shared.metalCIContext.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: srgb)
     }
 
     private static func loadNormalizedCIImage(from url: URL, isRAW: Bool) throws -> CIImage {
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        let neutralCtx = CIContext(options: nil)
+        let neutralCtx = HardwareAccelerator.shared.colorManagedMetalCIContext
 
         if isRAW, let rawFilter = CIRAWFilter(imageURL: url), let rawOut = rawFilter.outputImage {
             // Render RAW decode cleanly into sRGB normalized [0,1] CGImage so .cube 3D LUTs map predictably

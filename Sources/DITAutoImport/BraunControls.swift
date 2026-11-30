@@ -72,7 +72,264 @@ extension View {
     }
 }
 
-// MARK: - Unified Custom Braun Dropdown (Replaces Native Gray SwiftUI.Menu)
+// MARK: - 120fps In-Window GPU Dropdown Overlay Host (Zero NSPopover Delay)
+
+struct BraunDropdownOverlayOption: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let badge: String?
+    let isSelected: Bool
+    let action: () -> Void
+}
+
+struct BraunDropdownOverlaySection: Identifiable {
+    let id: String
+    let title: String?
+    let options: [BraunDropdownOverlayOption]
+}
+
+struct BraunDropdownFooterAction {
+    let title: String
+    let systemImage: String
+    let action: () -> Void
+}
+
+@MainActor
+final class BraunDropdownManager: ObservableObject {
+    @Published var activeID: String?
+    @Published var anchorRect: CGRect = .zero
+    @Published var menuWidth: CGFloat = 290
+    @Published var sections: [BraunDropdownOverlaySection] = []
+    @Published var footerAction: BraunDropdownFooterAction?
+
+    func toggle(
+        id: String,
+        anchorRect: CGRect,
+        width: CGFloat,
+        sections: [BraunDropdownOverlaySection],
+        footerAction: BraunDropdownFooterAction?
+    ) {
+        if activeID == id {
+            dismiss()
+            return
+        }
+        self.anchorRect = anchorRect
+        self.menuWidth = width
+        self.sections = sections
+        self.footerAction = footerAction
+        withAnimation(.interactiveSpring(response: 0.15, dampingFraction: 0.88)) {
+            self.activeID = id
+        }
+    }
+
+    func dismiss() {
+        guard activeID != nil else { return }
+        withAnimation(.easeOut(duration: 0.11)) {
+            self.activeID = nil
+        }
+    }
+}
+
+private struct BraunDropdownManagerKey: EnvironmentKey {
+    static let defaultValue: BraunDropdownManager? = nil
+}
+
+extension EnvironmentValues {
+    var braunDropdownManager: BraunDropdownManager? {
+        get { self[BraunDropdownManagerKey.self] }
+        set { self[BraunDropdownManagerKey.self] = newValue }
+    }
+}
+
+struct BraunDropdownHostModifier: ViewModifier {
+    @ObservedObject var manager: BraunDropdownManager
+
+    func body(content: Content) -> some View {
+        content
+            .coordinateSpace(name: "BraunDropdownRoot")
+            .environment(\.braunDropdownManager, manager)
+            .overlay(alignment: .topLeading) {
+                if manager.activeID != nil {
+                    GeometryReader { containerGeo in
+                        ZStack(alignment: .topLeading) {
+                            // Instant hit-dismiss backdrop inside window/sheet
+                            Color.black.opacity(0.001)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    manager.dismiss()
+                                }
+
+                            floatingPanel(containerSize: containerGeo.size)
+                        }
+                        .frame(width: containerGeo.size.width, height: containerGeo.size.height, alignment: .topLeading)
+                    }
+                    .zIndex(999)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func floatingPanel(containerSize: CGSize) -> some View {
+        let totalRows = manager.sections.reduce(0) { $0 + $1.options.count }
+        let sectionHeaders = manager.sections.filter { $0.title?.isEmpty == false }.count
+        let estHeight = min(312.0, CGFloat(totalRows) * 32.0 + CGFloat(sectionHeaders) * 20.0 + (manager.footerAction != nil ? 40.0 : 16.0))
+        let panelW = min(manager.menuWidth, max(200, containerSize.width - 16))
+        let spaceBelow = containerSize.height - manager.anchorRect.maxY - 10
+        let openAbove = spaceBelow < estHeight && manager.anchorRect.minY > estHeight + 16
+        let posX = max(8, min(containerSize.width - panelW - 8, manager.anchorRect.minX))
+        let posY = openAbove
+            ? max(8, manager.anchorRect.minY - estHeight - 5)
+            : min(containerSize.height - estHeight - 8, manager.anchorRect.maxY + 5)
+
+        let listBody = VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(manager.sections.enumerated()), id: \.element.id) { secIdx, section in
+                if let secTitle = section.title, !secTitle.isEmpty {
+                    Text(secTitle)
+                        .font(DITFont.semibold(10))
+                        .foregroundColor(BraunTheme.textSecondary)
+                        .padding(.horizontal, 9)
+                        .padding(.top, secIdx == 0 ? 2 : 5)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(section.options) { opt in
+                        BraunOverlayOptionRow(option: opt) {
+                            opt.action()
+                            manager.dismiss()
+                        }
+                    }
+                }
+
+                if secIdx < manager.sections.count - 1 {
+                    Rectangle()
+                        .fill(BraunTheme.dividerLine)
+                        .frame(height: 1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                }
+            }
+        }
+        .padding(7)
+
+        VStack(spacing: 0) {
+            if totalRows > 8 || manager.sections.count > 2 {
+                ScrollView {
+                    listBody
+                }
+                .frame(height: estHeight - (manager.footerAction != nil ? 38 : 0))
+            } else {
+                listBody
+            }
+
+            if let footer = manager.footerAction {
+                Rectangle()
+                    .fill(BraunTheme.dividerLine)
+                    .frame(height: 1)
+
+                Button(action: {
+                    manager.dismiss()
+                    footer.action()
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: footer.systemImage)
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(footer.title)
+                            .font(DITFont.semibold(11.5))
+                        Spacer()
+                    }
+                    .foregroundColor(BraunTheme.braunOrange)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(width: panelW)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(BraunTheme.cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(BraunTheme.borderLight, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
+        .compositingGroup()
+        .offset(x: posX, y: posY)
+        .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: openAbove ? .bottomLeading : .topLeading)))
+    }
+}
+
+extension View {
+    func braunDropdownHost(manager: BraunDropdownManager) -> some View {
+        modifier(BraunDropdownHostModifier(manager: manager))
+    }
+}
+
+private struct BraunOverlayOptionRow: View {
+    let option: BraunDropdownOverlayOption
+    let onTap: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(option.isSelected ? BraunTheme.braunOrange : Color(red: 0.78, green: 0.77, blue: 0.74))
+                    .frame(width: 7, height: 7)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(option.title)
+                            .font(option.isSelected ? DITFont.semibold(12) : DITFont.medium(12))
+                            .foregroundColor(BraunTheme.textPrimary)
+                            .lineLimit(1)
+                        if let badge = option.badge, !badge.isEmpty {
+                            Text(badge)
+                                .font(DITFont.medium(9.5))
+                                .foregroundColor(option.isSelected ? BraunTheme.braunOrange : BraunTheme.textSecondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(BraunTheme.slotFill)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    if let sub = option.subtitle, !sub.isEmpty {
+                        Text(sub)
+                            .font(DITFont.regular(10))
+                            .foregroundColor(BraunTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if option.isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(BraunTheme.braunOrange)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        option.isSelected
+                            ? BraunTheme.braunOrange.opacity(0.09)
+                            : (isHovering ? BraunTheme.slotFill : Color.clear)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+    }
+}
+
+// MARK: - Unified Custom Braun Dropdown Trigger
 
 struct BraunDropdownOption<Value: Hashable>: Identifiable {
     let value: Value
@@ -107,12 +364,6 @@ enum BraunDropdownStyle {
     case compactPill(prefix: String, highlight: Bool = false)
 }
 
-struct BraunDropdownFooterAction {
-    let title: String
-    let systemImage: String
-    let action: () -> Void
-}
-
 struct BraunDropdown<Value: Hashable>: View {
     let displayValue: String
     let selection: Value
@@ -124,8 +375,14 @@ struct BraunDropdown<Value: Hashable>: View {
     var footerAction: BraunDropdownFooterAction? = nil
     let onSelect: (Value) -> Void
 
-    @State private var isOpen = false
+    @Environment(\.braunDropdownManager) private var manager
+    @State private var dropdownID = UUID().uuidString
+    @State private var anchorRect: CGRect = .zero
     @State private var isHoveringTrigger = false
+
+    private var isOpen: Bool {
+        manager?.activeID == dropdownID
+    }
 
     init(
         displayValue: String,
@@ -174,7 +431,29 @@ struct BraunDropdown<Value: Hashable>: View {
     var body: some View {
         Button(action: {
             guard !isDisabled && !isSnapshotPreview else { return }
-            isOpen.toggle()
+            let overlaySections = sections.enumerated().map { secIdx, sec in
+                BraunDropdownOverlaySection(
+                    id: "\(sec.id)-\(secIdx)",
+                    title: sec.title,
+                    options: sec.options.enumerated().map { optIdx, opt in
+                        BraunDropdownOverlayOption(
+                            id: "\(secIdx)-\(optIdx)-\(opt.title)",
+                            title: opt.title,
+                            subtitle: opt.subtitle,
+                            badge: opt.badge,
+                            isSelected: opt.value == selection,
+                            action: { onSelect(opt.value) }
+                        )
+                    }
+                )
+            }
+            manager?.toggle(
+                id: dropdownID,
+                anchorRect: anchorRect,
+                width: popoverWidth,
+                sections: overlaySections,
+                footerAction: footerAction
+            )
         }) {
             triggerBody
         }
@@ -183,9 +462,17 @@ struct BraunDropdown<Value: Hashable>: View {
         .onHover { hovering in
             isHoveringTrigger = hovering
         }
-        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            dropdownPopoverContent
-        }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        anchorRect = geo.frame(in: .named("BraunDropdownRoot"))
+                    }
+                    .onChange(of: geo.frame(in: .named("BraunDropdownRoot"))) { newRect in
+                        anchorRect = newRect
+                    }
+            }
+        )
     }
 
     @ViewBuilder
@@ -234,146 +521,6 @@ struct BraunDropdown<Value: Hashable>: View {
             .padding(.vertical, 5)
             .recessedSlot(cornerRadius: 7, isSelected: isOpen)
         }
-    }
-
-    private var totalItemCount: Int {
-        sections.reduce(0) { $0 + $1.options.count }
-    }
-
-    private var dropdownPopoverContent: some View {
-        let listContent = VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(sections.enumerated()), id: \.element.id) { secIdx, section in
-                if let secTitle = section.title, !secTitle.isEmpty {
-                    Text(secTitle)
-                        .font(DITFont.semibold(10))
-                        .foregroundColor(BraunTheme.textSecondary)
-                        .padding(.horizontal, 9)
-                        .padding(.top, secIdx == 0 ? 2 : 5)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(section.options) { opt in
-                        BraunDropdownRow(
-                            option: opt,
-                            isSelected: opt.value == selection
-                        ) {
-                            onSelect(opt.value)
-                            isOpen = false
-                        }
-                    }
-                }
-
-                if secIdx < sections.count - 1 {
-                    Rectangle()
-                        .fill(BraunTheme.dividerLine)
-                        .frame(height: 1)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                }
-            }
-        }
-        .padding(8)
-
-        return VStack(spacing: 0) {
-            if totalItemCount > 8 || sections.count > 2 {
-                ScrollView {
-                    listContent
-                }
-                .frame(maxHeight: 310)
-            } else {
-                listContent
-            }
-
-            if let footer = footerAction {
-                Rectangle()
-                    .fill(BraunTheme.dividerLine)
-                    .frame(height: 1)
-
-                Button(action: {
-                    isOpen = false
-                    footer.action()
-                }) {
-                    HStack(spacing: 6) {
-                        Image(systemName: footer.systemImage)
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(footer.title)
-                            .font(DITFont.semibold(11.5))
-                        Spacer()
-                    }
-                    .foregroundColor(BraunTheme.braunOrange)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .frame(width: popoverWidth)
-        .background(BraunTheme.cardFill)
-        .preferredColorScheme(.light)
-    }
-}
-
-private struct BraunDropdownRow<Value: Hashable>: View {
-    let option: BraunDropdownOption<Value>
-    let isSelected: Bool
-    let action: () -> Void
-
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(isSelected ? BraunTheme.braunOrange : Color(red: 0.78, green: 0.77, blue: 0.74))
-                    .frame(width: 7, height: 7)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text(option.title)
-                            .font(isSelected ? DITFont.semibold(12) : DITFont.medium(12))
-                            .foregroundColor(BraunTheme.textPrimary)
-                            .lineLimit(1)
-                        if let badge = option.badge, !badge.isEmpty {
-                            Text(badge)
-                                .font(DITFont.medium(9.5))
-                                .foregroundColor(isSelected ? BraunTheme.braunOrange : BraunTheme.textSecondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(BraunTheme.slotFill)
-                                .clipShape(Capsule())
-                        }
-                    }
-                    if let sub = option.subtitle, !sub.isEmpty {
-                        Text(sub)
-                            .font(DITFont.regular(10))
-                            .foregroundColor(BraunTheme.textSecondary)
-                            .lineLimit(1)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundColor(BraunTheme.braunOrange)
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6.5)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? BraunTheme.braunOrange.opacity(0.09)
-                            : (isHovering ? BraunTheme.slotFill : Color.clear)
-                    )
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
     }
 }
 

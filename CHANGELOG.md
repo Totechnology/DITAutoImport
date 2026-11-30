@@ -9,7 +9,14 @@
 - **Redesigned Fixed-Canvas `LUT` Studio (`12` Built-in Film Simulations)**:
   - Expanded built-in 33³ LUT library to **12** film stocks: **Fujifilm (6)** (`Classic Neg`, `Classic Chrome`, open-source `Eterna`, `Velvia 50`, `Pro 400H`, `ACROS 100`), **Kodak (4)** (`Portra 400`, `Kodak 2383`, `Gold 200`, `CineStill 800T`), and **Polaroid (2)** (`SX-70`, `Polaroid 600`), with brand filter pills and custom `.cube` support.
   - Replaced tab-switched compare buttons with an interactive **real-time swipe split canvas**, an instant **「按住看原图」** hold-to-compare button, and a **locked fixed-geometry workstation** unaffected by window resizing.
-  - Added **120fps preview acceleration**: shared Metal `CIContext` + background LUT cube prewarming + hardware `ImageIO` thumbnail decoding + GPU layer opacity intensity blending.
+  - Added **120fps preview acceleration**: shared Metal `CIContext` + background LUT cube prewarming + hardware `ImageIO` thumbnail decoding + GPU layer opacity intensity blending + Nano Banana default reference photo (`Resources/Assets/lut_sample_photo.png`).
+- **Global GPU & CPU Hardware Acceleration (`HardwareAccelerator`)**:
+  - Automatically detects Metal GPU (`MTLDevice`), CPU performance cores, and VideoToolbox hardware encoders at startup and displays the active accelerator badge in the header & transcode engine card.
+  - Rewrote LUT intensity blending (`ColorPipeline.blendCubeWithIdentity`) using **Accelerate `vDSP`** SIMD vector operations, parallelized 33³ LUT cube generation across performance cores, parallelized MD5 import verification (`JobRunner`), and parallelized batch photo LUT rendering (`AppDelegate`).
+- **120fps In-Window `BraunDropdownHost` & Header-Only Window Drag**:
+  - Replaced native `NSPopover` dropdowns with a zero-latency in-window GPU overlay (`BraunDropdownHost` + `BraunDropdownManager`).
+  - Disabled `isMovableByWindowBackground` so dragging the LUT compare swipe canvas or sliders never drags the window; window movement is bound cleanly to the top brand header / titlebar (`WindowDragHandleView`).
+  - Removed the duplicate 3-dot pill under the macOS traffic lights, replacing it with monochrome Braun calibration ticks and the live GPU badge.
 
 ## [1.4.0] - 2026-11-30
 ### Added

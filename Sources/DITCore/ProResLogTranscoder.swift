@@ -258,10 +258,7 @@ public final class ProResLogTranscoder {
         }
         writer.startSession(atSourceTime: .zero)
 
-        let ciContext = CIContext(options: [
-            .workingColorSpace: NSNull(),
-            .outputColorSpace: NSNull()
-        ])
+        let ciContext = HardwareAccelerator.shared.makeVideoCIContext()
 
         let totalSeconds = max(0.01, CMTimeGetSeconds(loadedDuration))
         let startWall = Date()

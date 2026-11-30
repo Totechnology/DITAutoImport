@@ -26,6 +26,8 @@ let package = Package(
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("Metal"),
+                .linkedFramework("Accelerate"),
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("CryptoKit")
             ]

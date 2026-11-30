@@ -126,7 +126,8 @@ public enum DITAssets {
         "prod_fujifilm_off",
         "prod_fujifilm_on",
         "prod_panasonic_off",
-        "prod_panasonic_on"
+        "prod_panasonic_on",
+        "lut_sample_photo"
     ]
 
     public static func image(named name: String) -> NSImage? {

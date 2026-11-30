@@ -274,7 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         )
         window.title = "DIT Auto Import"
         window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = true
+        window.isMovableByWindowBackground = false
         window.appearance = NSAppearance(named: .aqua)
         window.backgroundColor = NSColor(red: 0.957, green: 0.953, blue: 0.937, alpha: 1.0)
         window.minSize = NSSize(width: 1140, height: 720)
@@ -911,59 +911,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         photoBatchCancelled = false
         photoCancelLock.unlock()
 
+        let hwBadge = HardwareAccelerator.shared.capabilities.shortBadge
+        let workersCount = HardwareAccelerator.shared.recommendedPhotoConcurrency
         appState.isProcessingPhotos = true
         appState.photoLUTProgress = 0
-        appState.photoLUTStatusText = "正在启动 GPU 照片染色队列…"
+        appState.photoLUTStatusText = "启动 \(hwBadge) (\(workersCount) 线程并发) 照片染色…"
 
         photoLUTQueue.async { [weak self] in
             guard let self = self else { return }
+            let total = snapshot.count
+            let countLock = NSLock()
+            let workerQueue = DispatchQueue(label: "io.github.ditautoimport.photolut.workers", qos: .userInitiated, attributes: .concurrent)
+            let sem = DispatchSemaphore(value: workersCount)
+            let group = DispatchGroup()
+
             var doneCount = 0
             var failCount = 0
-            let total = snapshot.count
+            var finishedCount = 0
+            var didCancel = false
 
-            for (pos, item) in snapshot.enumerated() {
+            for item in snapshot {
                 let itemID = item.id
                 self.photoCancelLock.lock()
                 let cancelled = self.photoBatchCancelled
                 self.photoCancelLock.unlock()
                 if cancelled {
+                    didCancel = true
+                    break
+                }
+
+                sem.wait()
+                group.enter()
+                workerQueue.async {
+                    defer {
+                        sem.signal()
+                        group.leave()
+                    }
+                    self.photoCancelLock.lock()
+                    let c = self.photoBatchCancelled
+                    self.photoCancelLock.unlock()
+                    if c {
+                        Task { @MainActor in
+                            if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
+                                self.appState.photoLUTItems[idx].status = .cancelled
+                            }
+                        }
+                        return
+                    }
+
                     Task { @MainActor in
                         if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.photoLUTItems[idx].status = .running
+                        }
+                    }
+
+                    do {
+                        let outURL = try PhotoLUTProcessor.processPhoto(sourceURL: item.sourceURL, options: options)
+                        countLock.lock()
+                        doneCount += 1
+                        finishedCount += 1
+                        let fin = finishedCount
+                        countLock.unlock()
+                        Task { @MainActor in
+                            if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
+                                self.appState.photoLUTItems[idx].status = .done
+                                self.appState.photoLUTItems[idx].outputPath = outURL.path
+                            }
+                            self.appState.photoLUTProgress = Double(fin) / Double(total)
+                            self.appState.photoLUTStatusText = "[\(fin)/\(total)] 已完成 \(item.fileName)"
+                        }
+                    } catch {
+                        countLock.lock()
+                        failCount += 1
+                        finishedCount += 1
+                        let fin = finishedCount
+                        countLock.unlock()
+                        Task { @MainActor in
+                            if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
+                                self.appState.photoLUTItems[idx].status = .failed
+                                self.appState.photoLUTItems[idx].errorMessage = error.localizedDescription
+                            }
+                            self.appState.photoLUTProgress = Double(fin) / Double(total)
+                        }
+                    }
+                }
+            }
+
+            group.wait()
+
+            if didCancel {
+                Task { @MainActor in
+                    for item in snapshot {
+                        if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == item.id }),
+                           self.appState.photoLUTItems[idx].status == .pending {
                             self.appState.photoLUTItems[idx].status = .cancelled
                         }
-                        self.appState.isProcessingPhotos = false
-                        self.appState.photoLUTStatusText = "已停止照片导出（已完成 \(doneCount)/\(total)）"
                     }
-                    return
+                    self.appState.isProcessingPhotos = false
+                    self.appState.photoLUTStatusText = "已停止照片导出（已完成 \(doneCount)/\(total)）"
                 }
-
-                Task { @MainActor in
-                    if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
-                        self.appState.photoLUTItems[idx].status = .running
-                    }
-                    self.appState.photoLUTStatusText = "[\(pos + 1)/\(total)] 正在染色 \(item.fileName)..."
-                }
-
-                do {
-                    let outURL = try PhotoLUTProcessor.processPhoto(sourceURL: item.sourceURL, options: options)
-                    doneCount += 1
-                    Task { @MainActor in
-                        if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
-                            self.appState.photoLUTItems[idx].status = .done
-                            self.appState.photoLUTItems[idx].outputPath = outURL.path
-                        }
-                        self.appState.photoLUTProgress = Double(pos + 1) / Double(total)
-                    }
-                } catch {
-                    failCount += 1
-                    Task { @MainActor in
-                        if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
-                            self.appState.photoLUTItems[idx].status = .failed
-                            self.appState.photoLUTItems[idx].errorMessage = error.localizedDescription
-                        }
-                        self.appState.photoLUTProgress = Double(pos + 1) / Double(total)
-                    }
-                }
+                return
             }
 
             let summary = "照片染色完成：成功 \(doneCount) 张" + (failCount > 0 ? "，失败 \(failCount) 张" : "")

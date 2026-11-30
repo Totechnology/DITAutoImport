@@ -219,7 +219,7 @@ struct TranscodeView: View {
                     .font(DITFont.semibold(12.5))
                     .foregroundColor(textPrimary)
                     .lineLimit(1)
-                Text("纯净技术还原体系 · 全厂商 Log → Rec.709 / 电影工业中间色域")
+                Text(HardwareAccelerator.shared.capabilities.detailSummary)
                     .font(DITFont.regular(10.5))
                     .foregroundColor(textSecondary)
                     .lineLimit(1)

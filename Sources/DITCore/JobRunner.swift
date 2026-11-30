@@ -328,13 +328,21 @@ public final class JobRunner {
             )
         }
 
-        // Stage: Verifying (count + bytes + full MD5)
+        // Stage: Verifying (count + bytes + parallel multi-core full MD5)
         journal.status = .verifying
         try? JournalStore.save(journal, baseSupportDir: supportDir)
-        runLog.logEvent("开始全量校验（数量/字节/MD5）")
+        let verifyConcurrency = HardwareAccelerator.shared.recommendedVerifyConcurrency
+        runLog.logEvent("开始全量校验（数量/字节/MD5 · \(verifyConcurrency) 核并发）")
 
-        var verifiedCount = 0
-        for plan in plans {
+        struct VerifyTaskItem: Sendable {
+            let planIndex: Int
+            let pf: PlannedFile
+            let dstURL: URL
+            let expectedMD5: String
+        }
+
+        var verifyQueueItems: [VerifyTaskItem] = []
+        for (pIdx, plan) in plans.enumerated() {
             let partialURL = destRoot.appendingPathComponent(plan.partialName, isDirectory: true)
             let actualFiles = ((try? fm.contentsOfDirectory(atPath: partialURL.path)) ?? [])
                 .filter { !DeviceIdentifier.isHiddenName($0) }
@@ -350,21 +358,68 @@ public final class JobRunner {
                     let msg = "校验缺少记录: \(pf.source.relPath)"
                     return failJob(&journal, status: .failed, msg: msg, runLog: runLog, supportDir: supportDir, copiedCount: copiedCount, skippedResumeCount: skippedResumeCount)
                 }
+                verifyQueueItems.append(VerifyTaskItem(planIndex: pIdx, pf: pf, dstURL: dstURL, expectedMD5: expectedMD5))
+            }
+        }
+
+        let verifyLock = NSLock()
+        let verifySem = DispatchSemaphore(value: verifyConcurrency)
+        let verifyGroup = DispatchGroup()
+        let verifyWorkerQueue = DispatchQueue(label: "io.github.ditautoimport.verify", qos: .userInitiated, attributes: .concurrent)
+
+        var verifiedCount = 0
+        var verifyFailureMsg: String?
+        var verifiedMD5s: [String: String] = [:]
+
+        for item in verifyQueueItems {
+            verifyLock.lock()
+            let failedAlready = (verifyFailureMsg != nil)
+            verifyLock.unlock()
+            if failedAlready { break }
+
+            verifySem.wait()
+            verifyGroup.enter()
+            verifyWorkerQueue.async {
+                defer {
+                    verifySem.signal()
+                    verifyGroup.leave()
+                }
+                verifyLock.lock()
+                let stopEarly = (verifyFailureMsg != nil)
+                verifyLock.unlock()
+                if stopEarly { return }
+
                 do {
-                    let check = try Copier.md5AndSize(of: dstURL)
-                    if check.size != pf.source.size || check.md5 != expectedMD5 {
-                        let msg = "校验失败 \(pf.destRelPath): size=\(check.size)/\(pf.source.size), md5=\(check.md5)/\(expectedMD5)"
-                        return failJob(&journal, status: .failed, msg: msg, runLog: runLog, supportDir: supportDir, copiedCount: copiedCount, skippedResumeCount: skippedResumeCount)
+                    let check = try Copier.md5AndSize(of: item.dstURL)
+                    if check.size != item.pf.source.size || check.md5 != item.expectedMD5 {
+                        let msg = "校验失败 \(item.pf.destRelPath): size=\(check.size)/\(item.pf.source.size), md5=\(check.md5)/\(item.expectedMD5)"
+                        verifyLock.lock()
+                        if verifyFailureMsg == nil { verifyFailureMsg = msg }
+                        verifyLock.unlock()
+                        return
                     }
-                    journal.fileRecords[pf.source.relPath]?.md5Dst = check.md5
-                    journal.fileRecords[pf.source.relPath]?.status = .verified
+                    verifyLock.lock()
+                    verifiedMD5s[item.pf.source.relPath] = check.md5
                     verifiedCount += 1
-                    emit(.verifying, verified: verifiedCount, msg: "已校验 \(pf.source.fileName)")
+                    let vCount = verifiedCount
+                    verifyLock.unlock()
+                    emit(.verifying, verified: vCount, msg: "已校验 \(item.pf.source.fileName)")
                 } catch {
-                    let msg = "校验读取异常 \(pf.destRelPath): \(error.localizedDescription)"
-                    return failJob(&journal, status: .failed, msg: msg, runLog: runLog, supportDir: supportDir, copiedCount: copiedCount, skippedResumeCount: skippedResumeCount)
+                    let msg = "校验读取异常 \(item.pf.destRelPath): \(error.localizedDescription)"
+                    verifyLock.lock()
+                    if verifyFailureMsg == nil { verifyFailureMsg = msg }
+                    verifyLock.unlock()
                 }
             }
+        }
+        verifyGroup.wait()
+
+        if let errMsg = verifyFailureMsg {
+            return failJob(&journal, status: .failed, msg: errMsg, runLog: runLog, supportDir: supportDir, copiedCount: copiedCount, skippedResumeCount: skippedResumeCount)
+        }
+        for (relPath, md5Val) in verifiedMD5s {
+            journal.fileRecords[relPath]?.md5Dst = md5Val
+            journal.fileRecords[relPath]?.status = .verified
         }
         try? JournalStore.save(journal, baseSupportDir: supportDir)
         runLog.logEvent("全量校验通过: \(verifiedCount)/\(totalFiles)")

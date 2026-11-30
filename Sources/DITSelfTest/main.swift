@@ -798,6 +798,24 @@ do {
     let m709HashVideoAfter = try sha256Hex(m709MP4)
     let m709HashPhotoAfter = try sha256Hex(m709JPG)
     check(m709HashVideoAfter == m709HashVideo && m709HashPhotoAfter == m709HashPhoto, "Source card untouched after .rec709Only and .both runs")
+
+    // 6n. HardwareAccelerator GPU/CPU detection + vDSP SIMD Cube Blending + Nano Banana LUT Sample Photo
+    let hw = HardwareAccelerator.shared.capabilities
+    check(hw.performanceCPUCores >= 1 && !hw.gpuName.isEmpty && !hw.detailSummary.isEmpty, "HardwareAccelerator detected GPU/CPU: \(hw.detailSummary)")
+
+    let cubeA = try reloadedLib.cubeData(for: "builtin_kodak_portra_400")
+    let halfCube = ColorPipeline.blendCubeWithIdentity(cubeA, intensity: 0.5)
+    let rawFloats = cubeA.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    let halfFloats = halfCube.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    // Verify mid-cube voxel matches linear midpoint formula `(id + src) * 0.5` within < 1e-5
+    let testIdx = (16 * 33 * 33 + 16 * 33 + 16) * 4
+    let expectedR = 0.5 + (rawFloats[testIdx] - 0.5) * 0.5
+    check(abs(halfFloats[testIdx] - expectedR) < 1e-5, "Accelerate vDSP blendCubeWithIdentity matches exact math (< 1e-5)")
+
+    let samplePhotoLocated = PhotoLUTProcessor.locateDefaultLUTSamplePhoto()
+    check(samplePhotoLocated != nil, "Nano Banana LUT sample photo located at \(samplePhotoLocated?.lastPathComponent ?? "nil")")
+    let loadedBase = PhotoLUTProcessor.loadPreviewBaseCGImage(sourceURL: nil, isVideo: false, maxDimension: 840)
+    check(loadedBase.width == 840 && (470...475).contains(loadedBase.height), "Hardware ImageIO loads bundled Nano Banana LUT sample photo (\(loadedBase.width)x\(loadedBase.height))")
 } catch {
     check(false, "End-to-end test threw unexpected error: \(error)")
 }
