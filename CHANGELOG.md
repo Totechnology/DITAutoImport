@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.5.0] - 2026-11-30
+### Added
+- **Modal 3-Mode Import Decision & Dedicated `-709-` Sibling Folder**:
+  - Primary CTA renamed cleanly to **`导入`**; when cards contain regular videos, clicking `导入` opens a tactile confirmation modal offering: **1. `仅导出原片（默认）`**、**2. `仅导出还原 Rec.709`（跳过 Log 原片直出 `-709-`）**、**3. `原片与 Rec.709 两者都出`**.
+  - Restored videos export into standalone sibling folders `{Device}-{YYYYMMDD}-709-{Note}` using strict `.partial` staging, atomic commit, `-02` collision safety, and rollback script registration (`Rec709ImportExporter`).
+- **Top Centered Brand Header**: Centered the optical-lens AppIcon at the top of the window flanked by a Braun precision calibration UI module on the left and a calligraphic (`Snell Roundhand`) `DIT Auto Import` signature on the right.
+- **Redesigned Fixed-Canvas `LUT` Studio (`12` Built-in Film Simulations)**:
+  - Expanded built-in 33³ LUT library to **12** film stocks: **Fujifilm (6)** (`Classic Neg`, `Classic Chrome`, open-source `Eterna`, `Velvia 50`, `Pro 400H`, `ACROS 100`), **Kodak (4)** (`Portra 400`, `Kodak 2383`, `Gold 200`, `CineStill 800T`), and **Polaroid (2)** (`SX-70`, `Polaroid 600`), with brand filter pills and custom `.cube` support.
+  - Replaced tab-switched compare buttons with an interactive **real-time swipe split canvas**, an instant **「按住看原图」** hold-to-compare button, and a **locked fixed-geometry workstation** unaffected by window resizing.
+  - Added **120fps preview acceleration**: shared Metal `CIContext` + background LUT cube prewarming + hardware `ImageIO` thumbnail decoding + GPU layer opacity intensity blending.
+
+## [1.4.0] - 2026-11-30
+### Added
+- **Clean Separation of Color Restoration vs. Creative LUT Grading**:
+  - **Tab 1 (`导卡`)**: Focused purely on zero-risk archive offload + **automatic video color-mode detection & standard Rec.709 restoration** (reads Sony `M4ROOT/CLIP/*.XML` `CaptureGammaEquation` + per-vendor/model curves, supporting independent multi-card curve matching with live restoration progress & skip/cancel). Removed photo LUT & advanced CST clutter from Tab 1.
+  - **Tab 2 (`转码还原`)**: Dedicated exclusively to technical format transcoding (`ProRes` full family, `DNxHR`, `H.265`, `AV1`, `FFV1`) & Technical CST (`Log → Rec.709` or `进阶` cinema spaces like `RED Log3G10`, `DWG`, `ARRI LogC3/4`, `ACEScct`), free of creative LUT clutter.
+  - **Tab 3 (`风格染色`)**: Unified creative LUT grading studio supporting **BOTH Photos (JPG/HEIC/RAW) AND Videos (MP4/MOV/MXF)** in one clean workflow (`照片染色` / `视频染色`), with async background-cached BEFORE/AFTER live preview (including `AVAssetImageGenerator` video keyframe extraction) and shared `.cube` LUT library.
+- **Unified Braun Ceramic White Custom Controls (`BraunControls`)**: Replaced all native macOS gray `Menu` popups with custom warm-ceramic `BraunDropdown` popovers, unified `BraunSegmentedControl`, and `BraunCheckToggle` across every page.
+
+### Fixed
+- Eliminated main-thread `CIContext` preview re-decoding stalls inside `LUTStudioView` body via async debounced key-cached preview rendering.
+- Fixed queue re-run ergonomics (`TranscodeView`, `LUTStudioView` photo & video): finished queues can now be re-exported directly after changing LUTs, intensity, strategy, or codecs.
+- Fixed async queue progress mutations to look up items safely by `UUID` instead of captured array indices.
+- Fixed multi-card batch `isJobRunning` state flicker via `pendingJobCount` tracking and added clear inline disabled-reason hints near `"开始安全导入"`.
+
+## [1.3.0] - 2026-11-29
+### Added
+- **Multi-Vendor Color Space Transform (CST)**: Decoupled Input × Output CST supporting Sony (`S-Log3.Cine`, `S-Log3`, `S-Log2`), DJI (`D-Log M`, `D-Log`), Canon (`C-Log3`, `C-Log2`, `C-Log`), Fujifilm (`F-Log2`, `F-Log`), Panasonic (`V-Log`), `RED Log3G10`, `ARRI LogC3 / LogC4`, `Apple Log`, `Nikon N-Log`, `BMD Film Gen 5`, `DaVinci Wide Gamut`, and `ACEScct`. Output defaults cleanly to `Rec.709` and unlocks full intermediate/cross-vendor spaces when **「进阶」** is checked.
+- **Unified `.cube` LUT Library & 3rd Tab (`LUT 调色`)**: Added 4 built-in creative LUTs + persistent `.cube` import/delete + `0%–100%` intensity blending, live GPU before/after comparison preview, and standalone batch photo grading.
+- **Non-Destructive Photo LUT Export (`导卡` + Standalone)**: Preserves EXIF/TIFF/GPS metadata and writes graded photos into a `/lut` subfolder (leaving originals untouched), supporting JPG/HEIC and macOS native `CIRAWFilter` RAW decoding with 3 selectable strategies (`仅 JPG` / `仅解 RAW` / `JPG 与 RAW 同时处理`).
+
 ## [1.2.0] - 2026-11-26
 ### Added
 - **Universal macOS Installer (`.dmg`)**: Added reproducible `scripts/build-dmg.sh` and `scripts/fetch-handbrake-cli.sh` producing a Universal (`arm64 + x86_64`) `.dmg` image with drag-to-Applications layout and SHA-256 verification.
