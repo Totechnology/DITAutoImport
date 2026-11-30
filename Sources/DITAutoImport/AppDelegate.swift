@@ -10,14 +10,11 @@ private struct QueuedJob {
     let note: String
     let destRoot: URL
     let resumingJournal: JobJournal?
-    let autoTranscode: Bool
-    let transcodeCodec: TranscodeCodecPreset
-    let videoGrading: ColorGradingConfig
+    let autoRestore709: Bool
+    let restoreCodec: TranscodeCodecPreset
+    /// `nil` = auto-detect per card (`scan.detectedVideoColorSpace`), non-nil = manual Log override
+    let videoColorOverride: ColorSpaceProfile?
     let skipLiveClips: Bool
-    let autoPhotoLUT: Bool
-    let photoGrading: ColorGradingConfig
-    let photoStrategy: PhotoLUTTargetStrategy
-    let photoExportFormat: PhotoExportFormat
 
     static func resumeOnly(scan: ScanResult, note: String, destRoot: URL, journal: JobJournal) -> QueuedJob {
         QueuedJob(
@@ -25,19 +22,15 @@ private struct QueuedJob {
             note: note,
             destRoot: destRoot,
             resumingJournal: journal,
-            autoTranscode: false,
-            transcodeCodec: .prores422HQ,
-            videoGrading: ColorGradingConfig(),
-            skipLiveClips: true,
-            autoPhotoLUT: false,
-            photoGrading: ColorGradingConfig(),
-            photoStrategy: .jpgOnly,
-            photoExportFormat: .jpegHigh
+            autoRestore709: false,
+            restoreCodec: .prores422,
+            videoColorOverride: nil,
+            skipLiveClips: true
         )
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unchecked Sendable {
     private var statusMenu: StatusMenuController!
     private var volumeMonitor: VolumeMonitor!
     private var usbWatcher: USBWatcher!
@@ -48,7 +41,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let jobQueue = DispatchQueue(label: "io.github.ditautoimport.jobs", qos: .userInitiated)
     private let transcodeQueue = DispatchQueue(label: "io.github.ditautoimport.transcode", qos: .userInitiated)
     private let photoLUTQueue = DispatchQueue(label: "io.github.ditautoimport.photolut", qos: .userInitiated)
+    private let videoDyeQueue = DispatchQueue(label: "io.github.ditautoimport.videodye", qos: .userInitiated)
+
     private let transcodeRunner = TranscodeRunner()
+    private let videoDyeRunner = TranscodeRunner()
+
+    private let importRestoreLock = NSLock()
+    private var activeImportTranscodeRunner: TranscodeRunner?
+    private var importRestoreCancelled = false
 
     private let photoCancelLock = NSLock()
     private var photoBatchCancelled = false
@@ -62,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var activeJobDescription: String?
     private var activeProgressDetail: String?
-    private var isJobRunning = false
+    private var pendingJobCount = 0
     private var reservedNamesInSession = Set<String>()
 
     private let supportedVideoExts: Set<String> = ["MP4", "MOV", "MKV", "MXF", "AVI", "M4V", "MTS"]
@@ -96,9 +96,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.resumableJobs = JournalStore.listInterruptedJobs()
         state.availableLUTs = LUTLibrary.shared.allLUTs()
 
-        // Tab 1 callbacks
+        // Tab 1 callbacks (Import + Auto Rec.709 Video Restoration)
         state.onStartImport = { [weak self] scans, note, destURL in
             self?.startBatchImport(scans: scans, note: note, destURL: destURL)
+        }
+        state.onCancelImportRestore = { [weak self] in
+            self?.cancelImportVideoRestore()
         }
         state.onPickManualSource = { [weak self] in
             self?.pickManualSourceFolder()
@@ -127,15 +130,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.resumeInterruptedJobManually(journal)
         }
 
-        // Tab 2 callbacks
+        // Tab 2 callbacks (Technical Transcode & CST Restoration)
         state.onAddTranscodeFiles = { [weak self] in
-            self?.pickTranscodeFiles()
+            self?.pickVideoFiles(forVideoDye: false)
         }
         state.onAddTranscodeFolder = { [weak self] in
-            self?.pickTranscodeFolder()
+            self?.pickVideoFolder(forVideoDye: false)
         }
         state.onDropTranscodeURLs = { [weak self] urls in
-            self?.enqueueTranscodeURLs(urls)
+            self?.enqueueVideoURLs(urls, forVideoDye: false)
         }
         state.onRemoveTranscodeItem = { [weak self] id in
             self?.appState.transcodeItems.removeAll { $0.id == id }
@@ -143,7 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.onClearTranscodeItems = { [weak self] in
             self?.appState.transcodeItems.removeAll()
             self?.appState.transcodeOverallProgress = 0
-            self?.appState.transcodeOverallText = "支持 Apple ProRes 全系 · 全厂商 Log 色彩空间 · LUT 串联"
+            self?.appState.transcodeOverallText = "支持 Apple ProRes 全系 · 全厂商 Log 技术色彩还原 (CST)"
             self?.appState.transcodeFPS = nil
             self?.appState.transcodeETA = nil
         }
@@ -162,13 +165,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.cancelTranscodeBatch()
         }
 
-        // Tab 3 & LUT Library callbacks
-        state.onImportCubeLUT = { [weak self] assignTarget in
-            self?.importCubeLUT(assignTarget: assignTarget)
+        // Tab 3 callbacks (Creative LUT Dyeing: Shared Library + Photo + Video)
+        state.onImportCubeLUT = { [weak self] in
+            self?.importCubeLUT()
         }
         state.onDeleteCustomLUT = { [weak self] lutID in
             self?.deleteCustomLUT(id: lutID)
         }
+
         state.onAddPhotoLUTFiles = { [weak self] in
             self?.pickPhotoLUTFiles()
         }
@@ -179,10 +183,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.enqueuePhotoLUTURLs(urls)
         }
         state.onRemovePhotoLUTItem = { [weak self] id in
-            self?.appState.photoLUTItems.removeAll { $0.id == id }
+            guard let self = self else { return }
+            let removedURL = self.appState.photoLUTItems.first(where: { $0.id == id })?.sourceURL
+            self.appState.photoLUTItems.removeAll { $0.id == id }
+            if let removedURL = removedURL, self.appState.previewPhotoURL == removedURL {
+                self.appState.previewPhotoURL = self.appState.photoLUTItems.first?.sourceURL
+            }
         }
         state.onClearPhotoLUTItems = { [weak self] in
             self?.appState.photoLUTItems.removeAll()
+            self?.appState.previewPhotoURL = nil
             self?.appState.photoLUTProgress = 0
             self?.appState.photoLUTStatusText = "添加 JPG / HEIC / RAW 照片后即可套用 LUT 无损导出"
         }
@@ -202,6 +212,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         state.onCancelPhotoLUTBatch = { [weak self] in
             self?.cancelPhotoLUTBatch()
+        }
+
+        state.onAddVideoDyeFiles = { [weak self] in
+            self?.pickVideoFiles(forVideoDye: true)
+        }
+        state.onAddVideoDyeFolder = { [weak self] in
+            self?.pickVideoFolder(forVideoDye: true)
+        }
+        state.onDropVideoDyeURLs = { [weak self] urls in
+            self?.enqueueVideoURLs(urls, forVideoDye: true)
+        }
+        state.onRemoveVideoDyeItem = { [weak self] id in
+            guard let self = self else { return }
+            let removedURL = self.appState.videoDyeItems.first(where: { $0.id == id })?.sourceURL
+            self.appState.videoDyeItems.removeAll { $0.id == id }
+            if let removedURL = removedURL, self.appState.previewVideoURL == removedURL {
+                self.appState.previewVideoURL = self.appState.videoDyeItems.first?.sourceURL
+            }
+        }
+        state.onClearVideoDyeItems = { [weak self] in
+            self?.appState.videoDyeItems.removeAll()
+            self?.appState.previewVideoURL = nil
+            self?.appState.videoDyeProgress = 0
+            self?.appState.videoDyeFPS = nil
+            self?.appState.videoDyeETA = nil
+            self?.appState.videoDyeStatusText = "添加 MP4 / MOV / MXF 视频后即可套用 LUT 风格渲染导出"
+        }
+        state.onPickVideoDyeOutputDir = { [weak self] in
+            self?.pickVideoDyeOutputDir()
+        }
+        state.onOpenVideoDyeOutputDir = { [weak self] in
+            guard let dir = self?.appState.videoDyeOutputDir else { return }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+        state.onPickPreviewVideo = { [weak self] in
+            self?.pickPreviewSampleVideo()
+        }
+        state.onStartVideoDyeBatch = { [weak self] in
+            self?.startVideoDyeBatch()
+        }
+        state.onCancelVideoDyeBatch = { [weak self] in
+            self?.cancelVideoDyeBatch()
         }
 
         self.appState = state
@@ -387,9 +440,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 state.selectedScanPaths = validPaths
             }
             state.unrecognizedDevices = unknown
-            if let first = scans.first, !state.importVideoGrading.enableCST {
-                state.importVideoGrading.inputSpace = ColorSpaceProfile.recommendedInput(for: first.vendor, modelToken: first.detectedModelToken)
-            }
             if !scans.isEmpty && !state.isJobRunning {
                 state.statusMessage = "已就绪：请输入出行备注并点击“开始安全导入”"
             } else if scans.isEmpty && !state.isJobRunning {
@@ -483,10 +533,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // MARK: - LUT Library Actions
+    // MARK: - Shared Creative LUT Library Actions (Tab 3)
 
     @MainActor
-    private func importCubeLUT(assignTarget: String) {
+    private func importCubeLUT() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -500,16 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         do {
             let item = try LUTLibrary.shared.importCubeFile(from: url)
             appState.refreshAvailableLUTs()
-            switch assignTarget {
-            case "transcode":
-                appState.transcodeOptions.grading.lutID = item.id
-            case "importPhoto":
-                appState.importPhotoGrading.lutID = item.id
-            case "importVideo":
-                appState.importVideoGrading.lutID = item.id
-            default:
-                appState.photoLUTGrading.lutID = item.id
-            }
+            appState.dyeLUTID = item.id
             appState.bannerNotice = nil
         } catch {
             appState.bannerNotice = error.localizedDescription
@@ -520,51 +561,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func deleteCustomLUT(id: String) {
         try? LUTLibrary.shared.deleteCustomLUT(id: id)
         appState.refreshAvailableLUTs()
-        if appState.photoLUTGrading.lutID == id {
-            appState.photoLUTGrading.lutID = LUTLibrary.defaultBuiltInID
+        if appState.dyeLUTID == id {
+            appState.dyeLUTID = LUTLibrary.defaultBuiltInID
         }
         if appState.transcodeOptions.grading.lutID == id {
             appState.transcodeOptions.grading.lutID = nil
         }
-        if appState.importPhotoGrading.lutID == id {
-            appState.importPhotoGrading.lutID = LUTLibrary.defaultBuiltInID
-        }
-        if appState.importVideoGrading.lutID == id {
-            appState.importVideoGrading.lutID = nil
-        }
     }
 
-    // MARK: - Tab 2 Transcode Actions
+    // MARK: - Shared Video Queue Picker (Tab 2 Restoration & Tab 3 Video Dyeing)
 
     @MainActor
-    private func pickTranscodeFiles() {
+    private func pickVideoFiles(forVideoDye: Bool) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie, .movie, .avi]
-        panel.prompt = "添加到转码队列"
+        panel.prompt = forVideoDye ? "添加到视频染色队列" : "添加到转码还原队列"
         if panel.runModal() == .OK {
-            enqueueTranscodeURLs(panel.urls)
+            enqueueVideoURLs(panel.urls, forVideoDye: forVideoDye)
         }
     }
 
     @MainActor
-    private func pickTranscodeFolder() {
+    private func pickVideoFolder(forVideoDye: Bool) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.prompt = "扫描文件夹内视频"
         if panel.runModal() == .OK {
-            enqueueTranscodeURLs(panel.urls)
+            enqueueVideoURLs(panel.urls, forVideoDye: forVideoDye)
         }
     }
 
     @MainActor
-    private func enqueueTranscodeURLs(_ urls: [URL]) {
+    private func enqueueVideoURLs(_ urls: [URL], forVideoDye: Bool) {
         let fm = FileManager.default
-        var existingPaths = Set(appState.transcodeItems.map(\.sourceURL.path))
+        let currentItems = forVideoDye ? appState.videoDyeItems : appState.transcodeItems
+        var existingPaths = Set(currentItems.map(\.sourceURL.path))
         var added: [TranscodeQueueItem] = []
 
         func collectVideo(_ fileURL: URL) {
@@ -596,11 +632,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        if !added.isEmpty {
-            appState.transcodeItems.append(contentsOf: added.sorted { $0.fileName < $1.fileName })
-            appState.transcodeOverallText = "已就绪：共 \(appState.transcodeItems.count) 个视频待转码"
+        guard !added.isEmpty else { return }
+        let sorted = added.sorted { $0.fileName < $1.fileName }
+        if forVideoDye {
+            appState.videoDyeItems.append(contentsOf: sorted)
+            if appState.previewVideoURL == nil {
+                appState.previewVideoURL = sorted.first?.sourceURL
+            }
+            appState.videoDyeStatusText = "已就绪：共 \(appState.videoDyeItems.count) 个视频待染色"
+        } else {
+            appState.transcodeItems.append(contentsOf: sorted)
+            appState.transcodeOverallText = "已就绪：共 \(appState.transcodeItems.count) 个视频待还原转码"
         }
     }
+
+    // MARK: - Tab 2 Technical Transcode & Restoration Actions
 
     @MainActor
     private func pickTranscodeOutputDir() {
@@ -610,7 +656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
         panel.directoryURL = appState.transcodeOptions.outputDir
-        panel.prompt = "选择转码输出目录"
+        panel.prompt = "选择转码还原输出目录"
         if panel.runModal() == .OK, let url = panel.url {
             appState.transcodeOptions.outputDir = url
         }
@@ -618,19 +664,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @MainActor
     private func startTranscodeBatch() {
-        let targetIndices = appState.transcodeItems.indices.filter {
+        var targetIndices = appState.transcodeItems.indices.filter {
             let s = appState.transcodeItems[$0].status
             return s == .pending || s == .failed || s == .cancelled
         }
+        // Bug B fix: allow 1-click rerun when user changed CST/codec after batch finished
+        if targetIndices.isEmpty {
+            let doneIndices = appState.transcodeItems.indices.filter { appState.transcodeItems[$0].status == .done }
+            for idx in doneIndices {
+                appState.transcodeItems[idx].status = .pending
+                appState.transcodeItems[idx].progress = 0
+                appState.transcodeItems[idx].errorMessage = nil
+            }
+            targetIndices = doneIndices
+        }
         guard !targetIndices.isEmpty else { return }
 
-        let options = appState.transcodeOptions
-        let itemsSnapshot = targetIndices.map { (idx: $0, item: appState.transcodeItems[$0]) }
+        // Ensure Tab 2 strictly performs technical transcoding + CST restoration (never mixes creative LUT)
+        var options = appState.transcodeOptions
+        options.grading.lutID = nil
+
+        let itemsSnapshot = targetIndices.map { appState.transcodeItems[$0] }
         appState.isTranscoding = true
         appState.transcodeOverallProgress = 0
         appState.transcodeFPS = nil
         appState.transcodeETA = nil
-        appState.transcodeOverallText = "启动 \(options.codecPreset.shortBadge) 转码引擎…"
+        appState.transcodeOverallText = "启动 \(options.codecPreset.shortBadge) 还原引擎…"
 
         transcodeQueue.async { [weak self] in
             guard let self = self else { return }
@@ -638,20 +697,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var failCount = 0
             let total = itemsSnapshot.count
 
-            for (pos, pair) in itemsSnapshot.enumerated() {
+            for (pos, item) in itemsSnapshot.enumerated() {
+                let itemID = item.id
                 Task { @MainActor in
-                    if pair.idx < self.appState.transcodeItems.count {
-                        self.appState.transcodeItems[pair.idx].status = .running
-                        self.appState.transcodeItems[pair.idx].progress = 0
-                        self.appState.transcodeOverallText = "[\(pos + 1)/\(total)] 正在转码 \(pair.item.fileName)..."
+                    if let idx = self.appState.transcodeItems.firstIndex(where: { $0.id == itemID }) {
+                        self.appState.transcodeItems[idx].status = .running
+                        self.appState.transcodeItems[idx].progress = 0
                     }
+                    self.appState.transcodeOverallText = "[\(pos + 1)/\(total)] 正在转码 \(item.fileName)..."
                 }
 
                 do {
-                    let outURL = try self.transcodeRunner.transcode(sourceURL: pair.item.sourceURL, options: options) { prog in
+                    let outURL = try self.transcodeRunner.transcode(sourceURL: item.sourceURL, options: options) { prog in
                         Task { @MainActor in
-                            if pair.idx < self.appState.transcodeItems.count {
-                                self.appState.transcodeItems[pair.idx].progress = prog.fraction
+                            if let idx = self.appState.transcodeItems.firstIndex(where: { $0.id == itemID }) {
+                                self.appState.transcodeItems[idx].progress = prog.fraction
                             }
                             self.appState.transcodeOverallProgress = (Double(pos) + prog.fraction) / Double(total)
                             self.appState.transcodeFPS = prog.fps
@@ -660,17 +720,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     }
                     doneCount += 1
                     Task { @MainActor in
-                        if pair.idx < self.appState.transcodeItems.count {
-                            self.appState.transcodeItems[pair.idx].status = .done
-                            self.appState.transcodeItems[pair.idx].progress = 1.0
-                            self.appState.transcodeItems[pair.idx].outputPath = outURL.path
+                        if let idx = self.appState.transcodeItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.transcodeItems[idx].status = .done
+                            self.appState.transcodeItems[idx].progress = 1.0
+                            self.appState.transcodeItems[idx].outputPath = outURL.path
                         }
                         self.appState.transcodeOverallProgress = Double(pos + 1) / Double(total)
                     }
                 } catch TranscodeError.cancelled {
                     Task { @MainActor in
-                        if pair.idx < self.appState.transcodeItems.count {
-                            self.appState.transcodeItems[pair.idx].status = .cancelled
+                        if let idx = self.appState.transcodeItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.transcodeItems[idx].status = .cancelled
                         }
                         self.appState.isTranscoding = false
                         self.appState.transcodeFPS = nil
@@ -681,15 +741,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } catch {
                     failCount += 1
                     Task { @MainActor in
-                        if pair.idx < self.appState.transcodeItems.count {
-                            self.appState.transcodeItems[pair.idx].status = .failed
-                            self.appState.transcodeItems[pair.idx].errorMessage = error.localizedDescription
+                        if let idx = self.appState.transcodeItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.transcodeItems[idx].status = .failed
+                            self.appState.transcodeItems[idx].errorMessage = error.localizedDescription
                         }
                     }
                 }
             }
 
-            let summary = "转码完成：成功 \(doneCount) 个" + (failCount > 0 ? "，失败 \(failCount) 个" : "")
+            let summary = "还原转码完成：成功 \(doneCount) 个" + (failCount > 0 ? "，失败 \(failCount) 个" : "")
             HistoryStore.shared.append(TaskHistoryEntry(
                 timestamp: Date(),
                 deviceName: options.codecPreset.shortBadge,
@@ -697,7 +757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 resultText: summary,
                 status: failCount == 0 ? .done : .failed
             ))
-            Notifier.send(title: "视频转码完成", body: summary)
+            Notifier.send(title: "视频还原转码完成", body: summary)
 
             Task { @MainActor in
                 self.appState.isTranscoding = false
@@ -715,7 +775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appState.transcodeOverallText = "正在停止转码…"
     }
 
-    // MARK: - Tab 3 LUT Studio Actions
+    // MARK: - Tab 3 Creative LUT Dyeing (Photos)
 
     @MainActor
     private func pickPhotoLUTFiles() {
@@ -724,7 +784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.image, .jpeg, .heic, .png, .tiff, .rawImage]
-        panel.prompt = "添加到照片套色队列"
+        panel.prompt = "添加到照片染色队列"
         if panel.runModal() == .OK {
             enqueuePhotoLUTURLs(panel.urls)
         }
@@ -749,7 +809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.image, .jpeg, .heic, .png, .tiff, .rawImage]
-        panel.prompt = "选择预览样片"
+        panel.prompt = "选择照片预览样片"
         if panel.runModal() == .OK, let url = panel.url {
             appState.previewPhotoURL = url
         }
@@ -794,7 +854,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if appState.previewPhotoURL == nil {
                 appState.previewPhotoURL = sorted.first?.sourceURL
             }
-            appState.photoLUTStatusText = "已就绪：共 \(appState.photoLUTItems.count) 张照片待导出"
+            appState.photoLUTStatusText = "已就绪：共 \(appState.photoLUTItems.count) 张照片待染色"
         }
     }
 
@@ -806,7 +866,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
         panel.directoryURL = appState.photoLUTOutputDir
-        panel.prompt = "选择照片 LUT 导出目录"
+        panel.prompt = "选择照片染色导出目录"
         if panel.runModal() == .OK, let url = panel.url {
             appState.photoLUTOutputDir = url
         }
@@ -815,20 +875,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @MainActor
     private func startPhotoLUTBatch() {
         let strategy = appState.photoLUTStrategy
-        let targetIndices = appState.photoLUTItems.indices.filter { idx in
+        var targetIndices = appState.photoLUTItems.indices.filter { idx in
             let item = appState.photoLUTItems[idx]
             let s = item.status
             return (s == .pending || s == .failed || s == .cancelled) && PhotoLUTProcessor.matches(url: item.sourceURL, strategy: strategy)
         }
+        if targetIndices.isEmpty {
+            let doneIndices = appState.photoLUTItems.indices.filter { idx in
+                let item = appState.photoLUTItems[idx]
+                return item.status == .done && PhotoLUTProcessor.matches(url: item.sourceURL, strategy: strategy)
+            }
+            for idx in doneIndices {
+                appState.photoLUTItems[idx].status = .pending
+                appState.photoLUTItems[idx].errorMessage = nil
+            }
+            targetIndices = doneIndices
+        }
         guard !targetIndices.isEmpty else { return }
 
         let options = PhotoLUTOptions(
-            grading: appState.photoLUTGrading,
+            grading: appState.dyeGradingConfig,
             strategy: strategy,
             exportFormat: appState.photoLUTExportFormat,
             outputDir: appState.photoLUTOutputDir
         )
-        let snapshot = targetIndices.map { (idx: $0, item: appState.photoLUTItems[$0]) }
+        let snapshot = targetIndices.map { appState.photoLUTItems[$0] }
 
         photoCancelLock.lock()
         photoBatchCancelled = false
@@ -836,7 +907,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         appState.isProcessingPhotos = true
         appState.photoLUTProgress = 0
-        appState.photoLUTStatusText = "正在启动 GPU 照片调色队列…"
+        appState.photoLUTStatusText = "正在启动 GPU 照片染色队列…"
 
         photoLUTQueue.async { [weak self] in
             guard let self = self else { return }
@@ -844,14 +915,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var failCount = 0
             let total = snapshot.count
 
-            for (pos, pair) in snapshot.enumerated() {
+            for (pos, item) in snapshot.enumerated() {
+                let itemID = item.id
                 self.photoCancelLock.lock()
                 let cancelled = self.photoBatchCancelled
                 self.photoCancelLock.unlock()
                 if cancelled {
                     Task { @MainActor in
-                        if pair.idx < self.appState.photoLUTItems.count {
-                            self.appState.photoLUTItems[pair.idx].status = .cancelled
+                        if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.photoLUTItems[idx].status = .cancelled
                         }
                         self.appState.isProcessingPhotos = false
                         self.appState.photoLUTStatusText = "已停止照片导出（已完成 \(doneCount)/\(total)）"
@@ -860,43 +932,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
 
                 Task { @MainActor in
-                    if pair.idx < self.appState.photoLUTItems.count {
-                        self.appState.photoLUTItems[pair.idx].status = .running
-                        self.appState.photoLUTStatusText = "[\(pos + 1)/\(total)] 正在套色 \(pair.item.fileName)..."
+                    if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
+                        self.appState.photoLUTItems[idx].status = .running
                     }
+                    self.appState.photoLUTStatusText = "[\(pos + 1)/\(total)] 正在染色 \(item.fileName)..."
                 }
 
                 do {
-                    let outURL = try PhotoLUTProcessor.processPhoto(sourceURL: pair.item.sourceURL, options: options)
+                    let outURL = try PhotoLUTProcessor.processPhoto(sourceURL: item.sourceURL, options: options)
                     doneCount += 1
                     Task { @MainActor in
-                        if pair.idx < self.appState.photoLUTItems.count {
-                            self.appState.photoLUTItems[pair.idx].status = .done
-                            self.appState.photoLUTItems[pair.idx].outputPath = outURL.path
+                        if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.photoLUTItems[idx].status = .done
+                            self.appState.photoLUTItems[idx].outputPath = outURL.path
                         }
                         self.appState.photoLUTProgress = Double(pos + 1) / Double(total)
                     }
                 } catch {
                     failCount += 1
                     Task { @MainActor in
-                        if pair.idx < self.appState.photoLUTItems.count {
-                            self.appState.photoLUTItems[pair.idx].status = .failed
-                            self.appState.photoLUTItems[pair.idx].errorMessage = error.localizedDescription
+                        if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.photoLUTItems[idx].status = .failed
+                            self.appState.photoLUTItems[idx].errorMessage = error.localizedDescription
                         }
                         self.appState.photoLUTProgress = Double(pos + 1) / Double(total)
                     }
                 }
             }
 
-            let summary = "照片套色完成：成功 \(doneCount) 张" + (failCount > 0 ? "，失败 \(failCount) 张" : "")
+            let summary = "照片染色完成：成功 \(doneCount) 张" + (failCount > 0 ? "，失败 \(failCount) 张" : "")
             HistoryStore.shared.append(TaskHistoryEntry(
                 timestamp: Date(),
-                deviceName: "LUT 照片调色",
+                deviceName: "照片染色",
                 note: LUTLibrary.shared.lutName(for: options.grading.lutID),
                 resultText: summary,
                 status: failCount == 0 ? .done : .failed
             ))
-            Notifier.send(title: "照片 LUT 导出完成", body: summary)
+            Notifier.send(title: "照片风格染色完成", body: summary)
 
             Task { @MainActor in
                 self.appState.isProcessingPhotos = false
@@ -911,10 +983,157 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         photoCancelLock.lock()
         photoBatchCancelled = true
         photoCancelLock.unlock()
-        appState.photoLUTStatusText = "正在停止照片套色导出…"
+        appState.photoLUTStatusText = "正在停止照片染色导出…"
     }
 
-    // MARK: - DIT Import Queue (Tab 1)
+    // MARK: - Tab 3 Creative LUT Dyeing (Videos)
+
+    @MainActor
+    private func pickPreviewSampleVideo() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie, .movie, .avi]
+        panel.prompt = "选择视频预览样片"
+        if panel.runModal() == .OK, let url = panel.url {
+            appState.previewVideoURL = url
+        }
+    }
+
+    @MainActor
+    private func pickVideoDyeOutputDir() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = appState.videoDyeOutputDir
+        panel.prompt = "选择视频染色导出目录"
+        if panel.runModal() == .OK, let url = panel.url {
+            appState.videoDyeOutputDir = url
+        }
+    }
+
+    @MainActor
+    private func startVideoDyeBatch() {
+        var targetIndices = appState.videoDyeItems.indices.filter {
+            let s = appState.videoDyeItems[$0].status
+            return s == .pending || s == .failed || s == .cancelled
+        }
+        if targetIndices.isEmpty {
+            let doneIndices = appState.videoDyeItems.indices.filter { appState.videoDyeItems[$0].status == .done }
+            for idx in doneIndices {
+                appState.videoDyeItems[idx].status = .pending
+                appState.videoDyeItems[idx].progress = 0
+                appState.videoDyeItems[idx].errorMessage = nil
+            }
+            targetIndices = doneIndices
+        }
+        guard !targetIndices.isEmpty else { return }
+
+        let options = TranscodeOptions(
+            codecPreset: appState.videoDyeCodec,
+            format: appState.videoDyeContainer,
+            grading: appState.dyeGradingConfig,
+            qualityRF: 20,
+            maxResolution: appState.videoDyeMaxResolution,
+            outputDir: appState.videoDyeOutputDir
+        )
+        let snapshot = targetIndices.map { appState.videoDyeItems[$0] }
+        let lutName = LUTLibrary.shared.lutName(for: appState.dyeLUTID)
+
+        appState.isProcessingVideoDye = true
+        appState.videoDyeProgress = 0
+        appState.videoDyeFPS = nil
+        appState.videoDyeETA = nil
+        appState.videoDyeStatusText = "正在启动 GPU 视频染色（\(lutName)）…"
+
+        videoDyeQueue.async { [weak self] in
+            guard let self = self else { return }
+            var doneCount = 0
+            var failCount = 0
+            let total = snapshot.count
+
+            for (pos, item) in snapshot.enumerated() {
+                let itemID = item.id
+                Task { @MainActor in
+                    if let idx = self.appState.videoDyeItems.firstIndex(where: { $0.id == itemID }) {
+                        self.appState.videoDyeItems[idx].status = .running
+                        self.appState.videoDyeItems[idx].progress = 0
+                    }
+                    self.appState.videoDyeStatusText = "[\(pos + 1)/\(total)] 正在染色 \(item.fileName)..."
+                }
+
+                do {
+                    let outURL = try self.videoDyeRunner.transcode(sourceURL: item.sourceURL, options: options) { prog in
+                        Task { @MainActor in
+                            if let idx = self.appState.videoDyeItems.firstIndex(where: { $0.id == itemID }) {
+                                self.appState.videoDyeItems[idx].progress = prog.fraction
+                            }
+                            self.appState.videoDyeProgress = (Double(pos) + prog.fraction) / Double(total)
+                            self.appState.videoDyeFPS = prog.fps
+                            self.appState.videoDyeETA = prog.eta
+                        }
+                    }
+                    doneCount += 1
+                    Task { @MainActor in
+                        if let idx = self.appState.videoDyeItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.videoDyeItems[idx].status = .done
+                            self.appState.videoDyeItems[idx].progress = 1.0
+                            self.appState.videoDyeItems[idx].outputPath = outURL.path
+                        }
+                        self.appState.videoDyeProgress = Double(pos + 1) / Double(total)
+                    }
+                } catch TranscodeError.cancelled {
+                    Task { @MainActor in
+                        if let idx = self.appState.videoDyeItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.videoDyeItems[idx].status = .cancelled
+                        }
+                        self.appState.isProcessingVideoDye = false
+                        self.appState.videoDyeFPS = nil
+                        self.appState.videoDyeETA = nil
+                        self.appState.videoDyeStatusText = "已停止视频染色（已完成 \(doneCount)/\(total)）"
+                    }
+                    return
+                } catch {
+                    failCount += 1
+                    Task { @MainActor in
+                        if let idx = self.appState.videoDyeItems.firstIndex(where: { $0.id == itemID }) {
+                            self.appState.videoDyeItems[idx].status = .failed
+                            self.appState.videoDyeItems[idx].errorMessage = error.localizedDescription
+                        }
+                    }
+                }
+            }
+
+            let summary = "视频染色完成：成功 \(doneCount) 个" + (failCount > 0 ? "，失败 \(failCount) 个" : "")
+            HistoryStore.shared.append(TaskHistoryEntry(
+                timestamp: Date(),
+                deviceName: "视频染色",
+                note: lutName,
+                resultText: summary,
+                status: failCount == 0 ? .done : .failed
+            ))
+            Notifier.send(title: "视频风格染色完成", body: summary)
+
+            Task { @MainActor in
+                self.appState.isProcessingVideoDye = false
+                self.appState.videoDyeFPS = nil
+                self.appState.videoDyeETA = nil
+                self.appState.videoDyeStatusText = summary
+                self.appState.history = HistoryStore.shared.recent()
+            }
+        }
+    }
+
+    @MainActor
+    private func cancelVideoDyeBatch() {
+        videoDyeRunner.cancel()
+        appState.videoDyeStatusText = "正在停止视频染色…"
+    }
+
+    // MARK: - DIT Import Queue (Tab 1: Archive + Per-Card Auto Rec.709 Video Restoration)
 
     @MainActor
     private func startBatchImport(scans: [ScanResult], note: String, destURL: URL) {
@@ -923,15 +1142,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let names = scans.map(\.volumeName).joined(separator: " + ")
         Notifier.send(title: "开始导入", body: "\(names) · 备注：\(note)")
 
-        let autoTC = appState.autoTranscodeOnImport
-        let tcCodec = appState.importTranscodeCodec
-        let videoGrading = appState.importVideoGrading
+        let autoRestore709 = appState.autoTranscodeOnImport
+        let restoreCodec = appState.importTranscodeCodec
+        let colorOverride = appState.importVideoColorOverride
         let skipLive = appState.skipLiveClipsWhenTranscodingImport
-
-        let autoPhoto = appState.autoPhotoLUTOnImport
-        let photoGrading = appState.importPhotoGrading
-        let photoStrategy = appState.importPhotoLUTStrategy
-        let photoFormat = appState.importPhotoExportFormat
 
         for scan in scans {
             enqueueJob(QueuedJob(
@@ -939,21 +1153,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 note: note,
                 destRoot: destURL,
                 resumingJournal: nil,
-                autoTranscode: autoTC,
-                transcodeCodec: tcCodec,
-                videoGrading: videoGrading,
-                skipLiveClips: skipLive,
-                autoPhotoLUT: autoPhoto,
-                photoGrading: photoGrading,
-                photoStrategy: photoStrategy,
-                photoExportFormat: photoFormat
+                autoRestore709: autoRestore709,
+                restoreCodec: restoreCodec,
+                videoColorOverride: colorOverride,
+                skipLiveClips: skipLive
             ))
         }
     }
 
     private func enqueueJob(_ job: QueuedJob) {
+        let onMain = { [weak self] in
+            guard let self = self else { return }
+            self.pendingJobCount += 1
+            self.statusMenu?.updateIconTitle(isRunning: true)
+            Task { @MainActor in
+                self.appState?.isJobRunning = true
+            }
+        }
+        if Thread.isMainThread {
+            onMain()
+        } else {
+            DispatchQueue.main.async(execute: onMain)
+        }
+
         jobQueue.async { [weak self] in
             self?.executeJob(job)
+        }
+    }
+
+    private func cancelImportVideoRestore() {
+        importRestoreLock.lock()
+        importRestoreCancelled = true
+        let runner = activeImportTranscodeRunner
+        importRestoreLock.unlock()
+        runner?.cancel()
+        Task { @MainActor in
+            self.appState?.statusMessage = "正在跳过剩余 Rec.709 还原（原片已安全归档）…"
         }
     }
 
@@ -965,12 +1200,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let jobTitle = "\(job.scan.effectiveDisplayName) (\(job.scan.volumeName)) · \(job.note)"
         DispatchQueue.main.async {
-            self.isJobRunning = true
             self.activeJobDescription = jobTitle
             self.activeProgressDetail = "准备中…"
             self.statusMenu.updateIconTitle(isRunning: true)
             Task { @MainActor in
                 self.appState?.isJobRunning = true
+                self.appState?.isRestoringVideosOnImport = false
+                self.appState?.importRestoreProgress = 0
                 self.appState?.currentJobTitle = jobTitle
                 self.appState?.currentStage = .scanning
                 self.appState?.copiedCount = 0
@@ -983,6 +1219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let runner = JobRunner()
+        let holdDoneStageForRestore = job.autoRestore709 && job.scan.videoFilesCount > 0
         let outcome = runner.run(
             scan: job.scan,
             note: job.note,
@@ -991,6 +1228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             resumingJournal: job.resumingJournal
         ) { [weak self] prog in
             DispatchQueue.main.async {
+                let effectiveStage: JobStatus = (prog.stage == .done && holdDoneStageForRestore) ? .committing : prog.stage
                 let stageStr: String
                 switch prog.stage {
                 case .copying:
@@ -1001,12 +1239,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     stageStr = "生成实况照片：\(prog.liveCompleted)/\(prog.liveTotal)"
                 case .committing:
                     stageStr = "原子提交目录…"
+                case .done where holdDoneStageForRestore:
+                    stageStr = "原片归档校验完成，准备自动还原 Rec.709…"
                 default:
                     stageStr = prog.message
                 }
                 self?.activeProgressDetail = stageStr
                 Task { @MainActor in
-                    self?.appState?.currentStage = prog.stage
+                    self?.appState?.currentStage = effectiveStage
                     self?.appState?.copiedCount = prog.copiedCount
                     self?.appState?.totalFiles = prog.totalFiles
                     self?.appState?.verifiedCount = prog.verifiedCount
@@ -1019,64 +1259,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         var transcodeDoneCount = 0
         var transcodeFailCount = 0
-        var photoLUTDoneCount = 0
-        var photoLUTFailCount = 0
+        var transcodeCancelled = false
+        let resolvedInputProfile = job.videoColorOverride ?? job.scan.detectedVideoColorSpace
 
-        if outcome.status == .done && job.autoTranscode {
+        if outcome.status == .done && job.autoRestore709 {
             let videos = collectCommittedVideos(
                 in: outcome.committedFolders,
                 skipLiveFolders: job.skipLiveClips && job.scan.nonLiveVideoFilesCount > 0
             )
             if !videos.isEmpty {
                 let tcRunner = TranscodeRunner()
+                importRestoreLock.lock()
+                activeImportTranscodeRunner = tcRunner
+                importRestoreCancelled = false
+                importRestoreLock.unlock()
+
+                let grading: ColorGradingConfig = (resolvedInputProfile == .rec709)
+                    ? ColorGradingConfig(enableCST: false)
+                    : ColorGradingConfig(
+                        enableCST: true,
+                        inputSpace: resolvedInputProfile,
+                        advancedOutputEnabled: false,
+                        outputSpace: .rec709,
+                        lutID: nil
+                    )
+
                 let totalTC = videos.count
+                DispatchQueue.main.async {
+                    Task { @MainActor in
+                        self.appState?.isRestoringVideosOnImport = true
+                        self.appState?.importRestoreProgress = 0
+                    }
+                }
+
                 for (i, item) in videos.enumerated() {
-                    let msg = "已归档，正在同步转码 [\(i + 1)/\(totalTC)] \(item.fileURL.lastPathComponent) → \(job.transcodeCodec.shortBadge)"
+                    importRestoreLock.lock()
+                    let isCancelledNow = importRestoreCancelled
+                    importRestoreLock.unlock()
+                    if isCancelledNow {
+                        transcodeCancelled = true
+                        break
+                    }
+
+                    let csLabel = (resolvedInputProfile == .rec709) ? "Rec.709 直转" : "\(resolvedInputProfile.shortBadge)→709"
+                    let msg = "自动还原 Rec.709 [\(i + 1)/\(totalTC)] \(item.fileURL.lastPathComponent) (\(csLabel))"
                     DispatchQueue.main.async {
                         self.activeProgressDetail = msg
                         Task { @MainActor in
                             self.appState?.statusMessage = msg
                         }
                     }
+
                     let tcOpts = TranscodeOptions(
-                        codecPreset: job.transcodeCodec,
-                        format: job.transcodeCodec.defaultContainer,
-                        grading: job.videoGrading,
+                        codecPreset: job.restoreCodec,
+                        format: job.restoreCodec.defaultContainer,
+                        grading: grading,
                         outputDir: item.outputDir
                     )
                     do {
-                        _ = try tcRunner.transcode(sourceURL: item.fileURL, options: tcOpts)
+                        _ = try tcRunner.transcode(sourceURL: item.fileURL, options: tcOpts) { prog in
+                            let overall = (Double(i) + prog.fraction) / Double(totalTC)
+                            Task { @MainActor in
+                                self.appState?.importRestoreProgress = overall
+                            }
+                        }
                         transcodeDoneCount += 1
+                    } catch TranscodeError.cancelled {
+                        transcodeCancelled = true
+                        break
                     } catch {
                         transcodeFailCount += 1
                     }
                 }
-            }
-        }
 
-        if outcome.status == .done && job.autoPhotoLUT && job.photoGrading.isActive {
-            let photos = collectCommittedPhotos(in: outcome.committedFolders, strategy: job.photoStrategy)
-            if !photos.isEmpty {
-                let totalPhotos = photos.count
-                for (i, item) in photos.enumerated() {
-                    let msg = "已归档，正在照片套 LUT [\(i + 1)/\(totalPhotos)] \(item.fileURL.lastPathComponent)"
-                    DispatchQueue.main.async {
-                        self.activeProgressDetail = msg
-                        Task { @MainActor in
-                            self.appState?.statusMessage = msg
-                        }
-                    }
-                    let pOpts = PhotoLUTOptions(
-                        grading: job.photoGrading,
-                        strategy: job.photoStrategy,
-                        exportFormat: job.photoExportFormat,
-                        outputDir: item.outputDir
-                    )
-                    do {
-                        _ = try PhotoLUTProcessor.processPhoto(sourceURL: item.fileURL, options: pOpts)
-                        photoLUTDoneCount += 1
-                    } catch {
-                        photoLUTFailCount += 1
+                importRestoreLock.lock()
+                activeImportTranscodeRunner = nil
+                importRestoreLock.unlock()
+
+                DispatchQueue.main.async {
+                    Task { @MainActor in
+                        self.appState?.isRestoringVideosOnImport = false
+                        self.appState?.importRestoreProgress = 1.0
                     }
                 }
             }
@@ -1090,20 +1353,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 resultText = "完成（\(outcome.totalCopiedFiles)文件）"
             }
-            if transcodeDoneCount > 0 || transcodeFailCount > 0 {
-                resultText += " + 转码\(transcodeDoneCount)个(\(job.transcodeCodec.shortBadge))"
+            if transcodeDoneCount > 0 || transcodeFailCount > 0 || transcodeCancelled {
+                let tag = resolvedInputProfile == .rec709 ? job.restoreCodec.shortBadge : "\(resolvedInputProfile.shortBadge)→709"
+                resultText += " + 还原\(transcodeDoneCount)个(\(tag))"
                 if transcodeFailCount > 0 {
                     resultText += ", \(transcodeFailCount)失败"
                 }
-            }
-            if photoLUTDoneCount > 0 || photoLUTFailCount > 0 {
-                resultText += " + 照片LUT \(photoLUTDoneCount)张"
-                if photoLUTFailCount > 0 {
-                    resultText += ", \(photoLUTFailCount)失败"
+                if transcodeCancelled {
+                    resultText += ", 已跳过剩余"
                 }
             }
             Notifier.send(
-                title: (transcodeDoneCount > 0 || photoLUTDoneCount > 0) ? "导卡与后期导出完成" : "导入完成",
+                title: transcodeDoneCount > 0 ? "导卡与 709 还原完成" : "导入完成",
                 body: "\(job.scan.volumeName) · \(resultText)"
             )
         case .interrupted:
@@ -1129,12 +1390,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let interruptedList = JournalStore.listInterruptedJobs()
 
         DispatchQueue.main.async {
-            self.isJobRunning = false
-            self.activeJobDescription = nil
-            self.activeProgressDetail = nil
-            self.statusMenu.updateIconTitle(isRunning: false)
+            self.pendingJobCount = max(0, self.pendingJobCount - 1)
+            let allDone = (self.pendingJobCount == 0)
+            if allDone {
+                self.activeJobDescription = nil
+                self.activeProgressDetail = nil
+                self.statusMenu.updateIconTitle(isRunning: false)
+            }
             Task { @MainActor in
-                self.appState?.isJobRunning = false
+                self.appState?.isRestoringVideosOnImport = false
+                if allDone {
+                    self.appState?.isJobRunning = false
+                }
                 self.appState?.currentStage = outcome.status
                 self.appState?.history = HistoryStore.shared.recent()
                 self.appState?.resumableJobs = interruptedList
@@ -1166,36 +1433,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard vals?.isRegularFile == true else { continue }
                 let ext = url.pathExtension.uppercased()
                 if targetExts.contains(ext) {
-                    list.append((url, outDir))
-                }
-            }
-        }
-        return list
-    }
-
-    private func collectCommittedPhotos(
-        in committedFolders: [URL],
-        strategy: PhotoLUTTargetStrategy
-    ) -> [(fileURL: URL, outputDir: URL)] {
-        let fm = FileManager.default
-        var list: [(URL, URL)] = []
-
-        for folder in committedFolders {
-            let name = folder.lastPathComponent
-            let isPhotoFolder = name.contains("-\(DITConfig.tokenJPG)-") || name.contains("-\(DITConfig.tokenRAW)-")
-            guard isPhotoFolder else { continue }
-
-            guard let items = try? fm.contentsOfDirectory(
-                at: folder,
-                includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-
-            let outDir = folder.appendingPathComponent("lut", isDirectory: true)
-            for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let vals = try? url.resourceValues(forKeys: [.isRegularFileKey])
-                guard vals?.isRegularFile == true else { continue }
-                if PhotoLUTProcessor.matches(url: url, strategy: strategy) {
                     list.append((url, outDir))
                 }
             }

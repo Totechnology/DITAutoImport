@@ -59,6 +59,8 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             detectedModelRaw: "OsmoPocket4",
             detectedModelToken: "Pocket4",
             customAlias: nil,
+            detectedVideoColorSpace: .djiDLogM,
+            detectedVideoColorReason: "设备识别：D-Log M",
             rootPath: "/Volumes/POCKET4",
             volumeUUID: "PREVIEW-POCKET4",
             volumeName: "POCKET4",
@@ -80,6 +82,8 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             detectedModelRaw: "Canon EOS R5",
             detectedModelToken: "EOSR5",
             customAlias: "A机-R5",
+            detectedVideoColorSpace: .canonCLog3,
+            detectedVideoColorReason: "设备识别：C-Log3",
             rootPath: "/Volumes/CANON_DC",
             volumeUUID: "PREVIEW-CANON",
             volumeName: "EOS_DIGITAL",
@@ -131,23 +135,21 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             state.selectedScanPaths = ["/Volumes/POCKET4"]
             state.autoTranscodeOnImport = true
             state.importTranscodeCodec = .prores422HQ
-            state.importVideoGrading = ColorGradingConfig(enableCST: true, inputSpace: .djiDLogM, advancedOutputEnabled: false, outputSpace: .rec709)
-            state.autoPhotoLUTOnImport = true
-            state.importPhotoGrading = ColorGradingConfig(lutID: LUTLibrary.defaultBuiltInID, lutIntensity: 0.85)
+            state.importVideoColorOverride = nil
             state.resumableJobs = resumableSample
             state.history = historySample
             if !renderSnapshot(state, to: target) { ok = false }
         } else {
-            // 1. Disconnected Product Carousel + Persistent Resumable Job
+            // 1. Disconnected Product Carousel + Persistent Resumable Job + Inline Disabled Reason Hint
             let s1 = AppState()
             s1.isSnapshotPreview = true
             s1.destURL = previewDestURL
             s1.activeTab = .ditImport
             s1.resumableJobs = resumableSample
             s1.history = []
-            if !renderSnapshot(s1, to: "\(target)/preview_tab1_disconnected.png") { ok = false }
+            if !renderSnapshot(s1, to: "\(target)/v14_tab1_disconnected.png") { ok = false }
 
-            // 2. Single Pocket 4 Connected + Video Auto-Transcode (D-Log M -> Rec.709) + Photo LUT Export Prompt
+            // 2. Single Pocket 4 Connected + Auto Rec.709 Video Restoration (Zero Photo LUT / CST clutter)
             let s2 = AppState()
             s2.isSnapshotPreview = true
             s2.destURL = previewDestURL
@@ -156,17 +158,14 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s2.recognizedScans = [pocketScan]
             s2.selectedScanPaths = ["/Volumes/POCKET4"]
             s2.autoTranscodeOnImport = true
-            s2.importTranscodeCodec = .prores422HQ
-            s2.importVideoGrading = ColorGradingConfig(enableCST: true, inputSpace: .djiDLogM, advancedOutputEnabled: false, outputSpace: .rec709)
-            s2.autoPhotoLUTOnImport = true
-            s2.importPhotoGrading = ColorGradingConfig(lutID: LUTLibrary.defaultBuiltInID, lutIntensity: 0.85)
-            s2.importPhotoLUTStrategy = .jpgOnly
+            s2.importTranscodeCodec = .prores422
+            s2.importVideoColorOverride = nil
             s2.resumableJobs = resumableSample
             s2.history = historySample
-            s2.statusMessage = "Pocket 4 已接入 · 可同步视频转码与照片套 LUT"
-            if !renderSnapshot(s2, to: "\(target)/preview_tab1_pocket4_connected.png") { ok = false }
+            s2.statusMessage = "Pocket 4 已接入 · 检测到视频自动匹配 D-Log M → Rec.709"
+            if !renderSnapshot(s2, to: "\(target)/v14_tab1_connected_709.png") { ok = false }
 
-            // 3. Multiple Connected Devices
+            // 3. Multiple Connected Devices + Multi-Card Independent Auto Color Match
             let s3 = AppState()
             s3.isSnapshotPreview = true
             s3.destURL = previewDestURL
@@ -174,6 +173,9 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s3.noteText = "阳朔"
             s3.recognizedScans = [canonScan, pocketScan]
             s3.selectedScanPaths = ["/Volumes/CANON_DC", "/Volumes/POCKET4"]
+            s3.autoTranscodeOnImport = true
+            s3.importTranscodeCodec = .prores422HQ
+            s3.importVideoColorOverride = nil
             s3.isJobRunning = true
             s3.currentStage = .verifying
             s3.copiedCount = 6
@@ -182,9 +184,9 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s3.liveTotal = 1
             s3.statusMessage = "MD5 校验中：4/6"
             s3.history = historySample
-            if !renderSnapshot(s3, to: "\(target)/preview_tab1_multidevice.png") { ok = false }
+            if !renderSnapshot(s3, to: "\(target)/v14_tab1_multidevice.png") { ok = false }
 
-            // 4. Tab 2 CST (Sony S-Log3 -> Advanced: RED Log3G10 / RWG) + LUT Overlay
+            // 4. Tab 2 Technical Transcode & CST Restoration (Zero LUT clutter, Unified Braun Controls)
             let s4 = AppState()
             s4.isSnapshotPreview = true
             s4.activeTab = .transcode
@@ -195,8 +197,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
                 inputSpace: .sonySLog3Cine,
                 advancedOutputEnabled: true,
                 outputSpace: .redLog3G10,
-                lutID: LUTLibrary.defaultBuiltInID,
-                lutIntensity: 0.65
+                lutID: nil
             )
             s4.transcodeItems = [
                 TranscodeQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/SONY_FX3/C0001.MP4"), fileSizeBytes: 2_450_000_000, status: .running, progress: 0.62),
@@ -208,17 +209,15 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s4.transcodeOverallText = "[1/3] 正在转码 C0001.MP4 (ProRes 422 HQ · S-Log3.Cine→Log3G10)..."
             s4.transcodeFPS = 96.4
             s4.transcodeETA = "00m18s"
-            if !renderSnapshot(s4, to: "\(target)/preview_tab2_prores_log3g10.png") { ok = false }
+            if !renderSnapshot(s4, to: "\(target)/v14_tab2_restore_cst.png") { ok = false }
 
-            // 5. Tab 3 LUT Studio & Batch Photo Grading
+            // 5. Tab 3 Creative LUT Studio - Photo Dyeing Mode
             let s5 = AppState()
             s5.isSnapshotPreview = true
             s5.activeTab = .lutStudio
-            s5.photoLUTGrading = ColorGradingConfig(
-                enableCST: false,
-                lutID: LUTLibrary.defaultBuiltInID,
-                lutIntensity: 0.85
-            )
+            s5.dyeMediaMode = .photo
+            s5.dyeLUTID = LUTLibrary.defaultBuiltInID
+            s5.dyeLUTIntensity = 0.85
             s5.photoLUTStrategy = .bothJPGAndRAW
             s5.photoLUTItems = [
                 PhotoLUTQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/A6700/DCIM/DSC00001.JPG"), fileSizeBytes: 14_200_000, status: .done),
@@ -228,7 +227,28 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s5.isProcessingPhotos = true
             s5.photoLUTProgress = 0.50
             s5.photoLUTStatusText = "[2/3] 正在解 RAW 并套用 Kodak 2383 暖调胶片 (85%)..."
-            if !renderSnapshot(s5, to: "\(target)/preview_tab3_lut_studio.png") { ok = false }
+            if !renderSnapshot(s5, to: "\(target)/v14_tab3_photo_dye.png") { ok = false }
+
+            // 6. Tab 3 Creative LUT Studio - Video Dyeing Mode
+            let s6 = AppState()
+            s6.isSnapshotPreview = true
+            s6.activeTab = .lutStudio
+            s6.dyeMediaMode = .video
+            s6.dyeLUTID = "builtin_teal_orange"
+            s6.dyeLUTIntensity = 0.85
+            s6.videoDyeCodec = .prores422HQ
+            s6.videoDyeContainer = .mov
+            s6.videoDyeItems = [
+                TranscodeQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/FX3_CARD/C0012.MP4"), fileSizeBytes: 1_820_000_000, status: .done, progress: 1.0),
+                TranscodeQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/POCKET4/DJI_0008.MP4"), fileSizeBytes: 640_000_000, status: .running, progress: 0.45),
+                TranscodeQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/CANON_DC/MVI_0005.MP4"), fileSizeBytes: 910_000_000, status: .pending, progress: 0.0)
+            ]
+            s6.isProcessingVideoDye = true
+            s6.videoDyeProgress = 0.48
+            s6.videoDyeStatusText = "[2/3] 正在染色 DJI_0008.MP4 (青橙电影感 85%)..."
+            s6.videoDyeFPS = 88.2
+            s6.videoDyeETA = "00m21s"
+            if !renderSnapshot(s6, to: "\(target)/v14_tab3_video_dye.png") { ok = false }
         }
     }
 

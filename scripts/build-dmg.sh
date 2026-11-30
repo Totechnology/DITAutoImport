@@ -33,8 +33,8 @@ fi
 
 swift "$ROOT_DIR/scripts/make_dmg_background.swift" "$STAGING/.background/background.png"
 
-cat > "$STAGING/首次安装必读 (README).txt" << 'EOF'
-DIT Auto Import v1.2.0 安装说明
+cat > "$STAGING/首次安装必读 (README).txt" << EOF
+DIT Auto Import v${VERSION} 安装说明
 ====================================
 
 1. 安装方法

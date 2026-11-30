@@ -186,6 +186,70 @@ public enum ColorSpaceProfile: String, CaseIterable, Codable, Identifiable, Send
         case .unknown: return .rec709
         }
     }
+
+    /// Read-only inspection of Sony M4ROOT/CLIP sidecar XML metadata (`CaptureGammaEquation` & `CaptureColorPrimaries`).
+    public static func detectFromSonyXML(url: URL) -> (profile: ColorSpaceProfile, reason: String)? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: 16 * 1024),
+              let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
+            return nil
+        }
+
+        func extractAttribute(itemName: String) -> String? {
+            let pattern = #"<Item[^>]*name\s*=\s*["']\#(itemName)["'][^>]*value\s*=\s*["']([^"']+)["']"#
+            let altPattern = #"<Item[^>]*value\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["']\#(itemName)["']"#
+            for pat in [pattern, altPattern] {
+                if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+                   let match = regex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)),
+                   let r = Range(match.range(at: 1), in: content) {
+                    return String(content[r]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                }
+            }
+            return nil
+        }
+
+        guard let gamma = extractAttribute(itemName: "CaptureGammaEquation") else {
+            return nil
+        }
+        let primaries = extractAttribute(itemName: "CaptureColorPrimaries") ?? ""
+
+        if gamma.contains("s-log3") || gamma.contains("slog3") {
+            if gamma.contains("cine") || primaries.contains("cine") {
+                return (.sonySLog3Cine, "XML 识别：S-Log3.Cine")
+            }
+            return (.sonySLog3, "XML 识别：S-Log3")
+        }
+        if gamma.contains("s-log2") || gamma.contains("slog2") {
+            return (.sonySLog2, "XML 识别：S-Log2")
+        }
+        if gamma.contains("rec709") || gamma.contains("itu709") || gamma.contains("s-cinetone") || gamma.contains("cinetone") || gamma == "std" {
+            return (.rec709, "XML 识别：标准 Rec.709")
+        }
+        return nil
+    }
+
+    /// Automatic per-card video color profile detection (strictly read-only).
+    public static func detectCardVideoColorSpace(
+        root: URL,
+        vendor: CameraVendor,
+        modelToken: String?,
+        files: [SourceFile]
+    ) -> (profile: ColorSpaceProfile, reason: String) {
+        if vendor == .sony {
+            for f in files where f.isSidecar && (f.fileName as NSString).pathExtension.uppercased() == "XML" {
+                let xmlURL = root.appendingPathComponent(f.relPath)
+                if let xmlResult = detectFromSonyXML(url: xmlURL) {
+                    return xmlResult
+                }
+            }
+        }
+        let rec = recommendedInput(for: vendor, modelToken: modelToken)
+        if rec == .rec709 {
+            return (.rec709, "标准 Rec.709")
+        }
+        return (rec, "设备识别：\(rec.shortBadge)")
+    }
 }
 
 public struct ColorGradingConfig: Equatable, Codable, Sendable {

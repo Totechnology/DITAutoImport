@@ -16,8 +16,8 @@ enum AppTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .ditImport: return "导卡"
-        case .transcode: return "转码"
-        case .lutStudio: return "LUT 调色"
+        case .transcode: return "转码还原"
+        case .lutStudio: return "风格染色"
         }
     }
 
@@ -25,7 +25,21 @@ enum AppTab: String, CaseIterable, Identifiable {
         switch self {
         case .ditImport: return "externaldrive.badge.checkmark"
         case .transcode: return "film.stack"
-        case .lutStudio: return "camera.filters"
+        case .lutStudio: return "paintpalette"
+        }
+    }
+}
+
+enum DyeMediaMode: String, CaseIterable, Identifiable {
+    case photo
+    case video
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .photo: return "照片染色"
+        case .video: return "视频染色"
         }
     }
 }
@@ -103,10 +117,10 @@ final class AppState: ObservableObject {
     var isSnapshotPreview: Bool = false
     @Published var activeTab: AppTab = .ditImport
 
-    // Shared LUT Library Cache
+    // Shared Creative LUT Library Cache (for Tab 3 风格染色)
     @Published var availableLUTs: [LUTItem] = LUTLibrary.shared.allLUTs()
 
-    // Tab 1: DIT Import State
+    // Tab 1: DIT Import + Auto Video Rec.709 Restoration State
     @Published var recognizedScans: [ScanResult] = []
     @Published var selectedScanPaths: Set<String> = []
     @Published var unrecognizedDevices: [String] = []
@@ -117,20 +131,14 @@ final class AppState: ObservableObject {
     @Published var destURL: URL = DestinationBookmarkStore.defaultDesktopURL
     @Published var lastSavedURL: URL?
 
-    // Tab 1: Inline Video Detection -> Auto-Transcode Option
+    // Tab 1: Video Auto-Detection -> Standard Rec.709 Restoration
     @Published var autoTranscodeOnImport: Bool = false
-    @Published var importTranscodeCodec: TranscodeCodecPreset = .prores422HQ
-    @Published var importVideoGrading: ColorGradingConfig = ColorGradingConfig()
+    @Published var importTranscodeCodec: TranscodeCodecPreset = .prores422
+    /// `nil` means auto-detect per card (`scan.detectedVideoColorSpace`); non-nil overrides all cards' input Log. Output is always Rec.709.
+    @Published var importVideoColorOverride: ColorSpaceProfile? = nil
     @Published var skipLiveClipsWhenTranscodingImport: Bool = true
-
-    // Tab 1: Inline Photo Detection -> Auto-LUT Export Option
-    @Published var autoPhotoLUTOnImport: Bool = false
-    @Published var importPhotoGrading: ColorGradingConfig = ColorGradingConfig(
-        lutID: LUTLibrary.defaultBuiltInID,
-        lutIntensity: 1.0
-    )
-    @Published var importPhotoLUTStrategy: PhotoLUTTargetStrategy = .jpgOnly
-    @Published var importPhotoExportFormat: PhotoExportFormat = .jpegHigh
+    @Published var isRestoringVideosOnImport: Bool = false
+    @Published var importRestoreProgress: Double = 0.0
 
     @Published var isJobRunning: Bool = false
     @Published var currentStage: JobStatus = .pending
@@ -153,38 +161,50 @@ final class AppState: ObservableObject {
     @Published var aliasInputText: String = ""
     @Published var aliasScope: AliasScope = .cardOnly
 
-    // Tab 2: ProRes / CST / LUT / HandBrake Transcode State
+    // Tab 2: Technical Transcode & Color Space Restoration (CST only, no creative LUT clutter)
     @Published var selectedTranscodeCategory: TranscodeCategory = .prores
     @Published var transcodeItems: [TranscodeQueueItem] = []
     @Published var transcodeOptions: TranscodeOptions = TranscodeOptions()
     @Published var handBrakeVersion: String? = HandBrakeLocator.engineVersion()
     @Published var isTranscoding: Bool = false
     @Published var transcodeOverallProgress: Double = 0.0
-    @Published var transcodeOverallText: String = "支持 Apple ProRes 全系 · 全厂商 Log 色彩空间 · LUT 串联"
+    @Published var transcodeOverallText: String = "支持 Apple ProRes 全系 · 全厂商 Log 技术色彩还原 (CST)"
     @Published var transcodeFPS: Double?
     @Published var transcodeETA: String?
 
-    // Tab 3: LUT Studio & Batch Photo Grading State
+    // Tab 3: Creative LUT Dyeing Studio (Photos + Videos)
+    @Published var dyeMediaMode: DyeMediaMode = .photo
+    @Published var dyeLUTID: String? = LUTLibrary.defaultBuiltInID
+    @Published var dyeLUTIntensity: Double = 0.85
+
+    // Tab 3 - Photo Dyeing Queue
     @Published var photoLUTItems: [PhotoLUTQueueItem] = []
-    @Published var photoLUTGrading: ColorGradingConfig = ColorGradingConfig(
-        enableCST: false,
-        inputSpace: .sonySLog3Cine,
-        advancedOutputEnabled: false,
-        outputSpace: .rec709,
-        lutID: LUTLibrary.defaultBuiltInID,
-        lutIntensity: 0.85
-    )
     @Published var photoLUTStrategy: PhotoLUTTargetStrategy = .jpgOnly
     @Published var photoLUTExportFormat: PhotoExportFormat = .jpegHigh
     @Published var photoLUTOutputDir: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Desktop/DIT-LUT-Export", isDirectory: true)
+        .appendingPathComponent("Desktop/DIT-LUT-Photo", isDirectory: true)
     @Published var isProcessingPhotos: Bool = false
     @Published var photoLUTProgress: Double = 0.0
     @Published var photoLUTStatusText: String = "添加 JPG / HEIC / RAW 照片后即可套用 LUT 无损导出"
     @Published var previewPhotoURL: URL?
 
+    // Tab 3 - Video Dyeing Queue
+    @Published var videoDyeItems: [TranscodeQueueItem] = []
+    @Published var videoDyeCodec: TranscodeCodecPreset = .prores422HQ
+    @Published var videoDyeContainer: TranscodeContainer = .mov
+    @Published var videoDyeMaxResolution: TranscodeResolutionCap = .original
+    @Published var videoDyeOutputDir: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Desktop/DIT-LUT-Video", isDirectory: true)
+    @Published var isProcessingVideoDye: Bool = false
+    @Published var videoDyeProgress: Double = 0.0
+    @Published var videoDyeFPS: Double?
+    @Published var videoDyeETA: String?
+    @Published var videoDyeStatusText: String = "添加 MP4 / MOV / MXF 视频后即可套用 LUT 风格渲染导出"
+    @Published var previewVideoURL: URL?
+
     // Callbacks (Tab 1)
     var onStartImport: (([ScanResult], String, URL) -> Void)?
+    var onCancelImportRestore: (() -> Void)?
     var onPickManualSource: (() -> Void)?
     var onPickDestination: (() -> Void)?
     var onOpenLogs: (() -> Void)?
@@ -205,9 +225,10 @@ final class AppState: ObservableObject {
     var onStartTranscode: (() -> Void)?
     var onCancelTranscode: (() -> Void)?
 
-    // Callbacks (Tab 3 & LUT Library)
-    var onImportCubeLUT: ((_ assignTarget: String) -> Void)?
+    // Callbacks (Tab 3 - LUT Library + Photo & Video Dyeing)
+    var onImportCubeLUT: (() -> Void)?
     var onDeleteCustomLUT: ((String) -> Void)?
+
     var onAddPhotoLUTFiles: (() -> Void)?
     var onAddPhotoLUTFolder: (() -> Void)?
     var onDropPhotoLUTURLs: (([URL]) -> Void)?
@@ -218,6 +239,17 @@ final class AppState: ObservableObject {
     var onPickPreviewPhoto: (() -> Void)?
     var onStartPhotoLUTBatch: (() -> Void)?
     var onCancelPhotoLUTBatch: (() -> Void)?
+
+    var onAddVideoDyeFiles: (() -> Void)?
+    var onAddVideoDyeFolder: (() -> Void)?
+    var onDropVideoDyeURLs: (([URL]) -> Void)?
+    var onRemoveVideoDyeItem: ((UUID) -> Void)?
+    var onClearVideoDyeItems: (() -> Void)?
+    var onPickVideoDyeOutputDir: (() -> Void)?
+    var onOpenVideoDyeOutputDir: (() -> Void)?
+    var onPickPreviewVideo: (() -> Void)?
+    var onStartVideoDyeBatch: (() -> Void)?
+    var onCancelVideoDyeBatch: (() -> Void)?
 
     init() {
         let last = DestinationBookmarkStore.lastSelectedURL()
@@ -249,27 +281,36 @@ final class AppState: ObservableObject {
         selectedScans.reduce(0) { $0 + $1.nonLiveVideoFilesCount }
     }
 
-    var selectedJPGPhotoCount: Int {
-        selectedScans.reduce(0) { $0 + $1.jpgPhotoFilesCount }
-    }
-
-    var selectedRAWPhotoCount: Int {
-        selectedScans.reduce(0) { $0 + $1.rawPhotoFilesCount }
-    }
-
-    var selectedPhotoCount: Int {
-        selectedJPGPhotoCount + selectedRAWPhotoCount
-    }
-
-    var recommendedVideoInputSpace: ColorSpaceProfile {
-        guard let first = selectedScans.first else { return .sonySLog3Cine }
-        return ColorSpaceProfile.recommendedInput(for: first.vendor, modelToken: first.detectedModelToken)
+    var importDetectedColorSummary: String {
+        if let override = importVideoColorOverride {
+            return override == .rec709 ? "手动：标准 Rec.709" : "手动：\(override.shortBadge)"
+        }
+        let scans = selectedScans
+        if scans.isEmpty { return "自动识别" }
+        let distinctSpaces = Set(scans.map(\.detectedVideoColorSpace))
+        if distinctSpaces.count == 1, let first = scans.first {
+            return first.detectedVideoColorSpace == .rec709
+                ? "自动 · Rec.709"
+                : "自动 · \(first.detectedVideoColorSpace.shortBadge)"
+        }
+        return "自动 · 多卡匹配"
     }
 
     var preflightResult: PreflightCheckResult? {
         let scans = selectedScans
         guard !scans.isEmpty else { return nil }
         return Preflight.check(scans: scans, destRoot: destURL)
+    }
+
+    var importDisabledReason: String? {
+        if isJobRunning { return nil }
+        if recognizedScans.isEmpty { return "请接入相机 / 存储卡，或点击顶部「手动选卡」" }
+        if selectedScans.isEmpty { return "请先点击设备卡片选中至少一张存储卡" }
+        if sanitizedNote.isEmpty { return "请填写上方「出行备注」（用于生成规范归档目录）" }
+        if let pre = preflightResult, !pre.ok {
+            return pre.rejectionReason ?? "目标路径空间预检未通过"
+        }
+        return nil
     }
 
     var canStartImport: Bool {
@@ -280,23 +321,62 @@ final class AppState: ObservableObject {
         return true
     }
 
+    // Tab 2 checks
+    var isTranscodeRerun: Bool {
+        guard !transcodeItems.isEmpty else { return false }
+        return !transcodeItems.contains { $0.status == .pending || $0.status == .failed || $0.status == .cancelled } &&
+            transcodeItems.contains { $0.status == .done }
+    }
+
     var canStartTranscode: Bool {
         guard !isTranscoding else { return false }
         let needsHandBrake = !transcodeOptions.codecPreset.isProRes &&
-            !(transcodeOptions.grading.isActive && transcodeOptions.codecPreset.supportsNativeColorPass && transcodeOptions.format != .mkv)
+            !(transcodeOptions.grading.hasActiveCST && transcodeOptions.codecPreset.supportsNativeColorPass && transcodeOptions.format != .mkv)
         if needsHandBrake && handBrakeVersion == nil {
             return false
         }
-        return transcodeItems.contains { $0.status == .pending || $0.status == .failed || $0.status == .cancelled }
+        return transcodeItems.contains { $0.status == .pending || $0.status == .failed || $0.status == .cancelled || $0.status == .done }
+    }
+
+    // Tab 3 shared grading config (creative LUT only, zero CST clutter)
+    var dyeGradingConfig: ColorGradingConfig {
+        ColorGradingConfig(
+            enableCST: false,
+            inputSpace: .rec709,
+            advancedOutputEnabled: false,
+            outputSpace: .rec709,
+            applyToneMapping: false,
+            lutID: dyeLUTID,
+            lutIntensity: dyeLUTIntensity
+        )
+    }
+
+    var isPhotoDyeRerun: Bool {
+        let matching = photoLUTItems.filter { PhotoLUTProcessor.matches(url: $0.sourceURL, strategy: photoLUTStrategy) }
+        guard !matching.isEmpty else { return false }
+        return !matching.contains { $0.status == .pending || $0.status == .failed || $0.status == .cancelled } &&
+            matching.contains { $0.status == .done }
     }
 
     var canStartPhotoLUTBatch: Bool {
         guard !isProcessingPhotos else { return false }
-        guard photoLUTGrading.isActive else { return false }
+        guard dyeGradingConfig.hasActiveLUT else { return false }
         return photoLUTItems.contains {
-            ($0.status == .pending || $0.status == .failed || $0.status == .cancelled) &&
+            ($0.status == .pending || $0.status == .failed || $0.status == .cancelled || $0.status == .done) &&
             PhotoLUTProcessor.matches(url: $0.sourceURL, strategy: photoLUTStrategy)
         }
+    }
+
+    var isVideoDyeRerun: Bool {
+        guard !videoDyeItems.isEmpty else { return false }
+        return !videoDyeItems.contains { $0.status == .pending || $0.status == .failed || $0.status == .cancelled } &&
+            videoDyeItems.contains { $0.status == .done }
+    }
+
+    var canStartVideoDyeBatch: Bool {
+        guard !isProcessingVideoDye else { return false }
+        guard dyeGradingConfig.hasActiveLUT else { return false }
+        return videoDyeItems.contains { $0.status == .pending || $0.status == .failed || $0.status == .cancelled || $0.status == .done }
     }
 
     var previewFolderNames: [String] {
@@ -360,5 +440,12 @@ final class AppState: ObservableObject {
     func selectTranscodeCodec(_ preset: TranscodeCodecPreset) {
         selectedTranscodeCategory = preset.category
         transcodeOptions.selectCodecPreset(preset)
+    }
+
+    func selectVideoDyeCodec(_ preset: TranscodeCodecPreset) {
+        videoDyeCodec = preset
+        if !preset.supportedContainers.contains(videoDyeContainer) {
+            videoDyeContainer = preset.defaultContainer
+        }
     }
 }

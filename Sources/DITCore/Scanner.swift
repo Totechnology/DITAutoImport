@@ -61,12 +61,23 @@ public enum Scanner {
             ? nil
             : aliasStore.resolveAlias(volumeUUID: volumeUUID, deviceModelKey: tempModelKey)?.alias
 
+        let colorDetection: (profile: ColorSpaceProfile, reason: String) = (device == .unknown)
+            ? (.rec709, "标准 Rec.709")
+            : ColorSpaceProfile.detectCardVideoColorSpace(
+                root: root,
+                vendor: vendor,
+                modelToken: detected.token,
+                files: files
+            )
+
         return ScanResult(
             device: device,
             vendor: vendor,
             detectedModelRaw: detected.raw,
             detectedModelToken: detected.token,
             customAlias: resolvedAlias,
+            detectedVideoColorSpace: colorDetection.profile,
+            detectedVideoColorReason: colorDetection.reason,
             rootPath: root.path,
             volumeUUID: volumeUUID,
             volumeName: volumeName,

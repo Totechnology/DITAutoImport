@@ -261,12 +261,14 @@ public final class LUTLibrary {
             let cb0 = smoothSCurve(b, strength: 0.28)
             let l2 = 0.2126 * cr0 + 0.7152 * cg0 + 0.0722 * cb0
             let sat = 0.78
-            var cr = l2 + (cr0 - l2) * sat
-            var cg = l2 + (cg0 - l2) * sat
-            var cb = l2 + (cb0 - l2) * sat
-            cr -= 0.015 * (1.0 - l2)
-            cb += 0.030 * (1.0 - l2 * 0.4)
-            return (cr, cg, cb)
+            let cr = l2 + (cr0 - l2) * sat
+            let cg = l2 + (cg0 - l2) * sat
+            let cb = l2 + (cb0 - l2) * sat
+            return (
+                cr - 0.015 * (1.0 - l2),
+                cg,
+                cb + 0.030 * (1.0 - l2 * 0.4)
+            )
 
         case "builtin_noir_bw":
             // High-contrast silver gelatin monochrome (warm yellow/red filter weighting)

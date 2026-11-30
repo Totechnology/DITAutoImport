@@ -2,6 +2,7 @@ import Foundation
 import CoreImage
 import CoreGraphics
 import ImageIO
+import AVFoundation
 import UniformTypeIdentifiers
 
 public enum PhotoLUTTargetStrategy: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -201,15 +202,35 @@ public enum PhotoLUTProcessor {
         maxDimension: CGFloat = 520,
         lutLibrary: LUTLibrary = .shared
     ) -> (before: CGImage, after: CGImage) {
-        let baseCG: CGImage
-        if let url = sourceURL,
-           let loaded = loadThumbnailCGImage(from: url, maxDimension: maxDimension) {
-            baseCG = loaded
-        } else {
-            baseCG = makeCalibrationSampleCGImage(width: 520, height: 320)
-        }
+        let baseCG = loadPreviewBaseCGImage(sourceURL: sourceURL, isVideo: false, maxDimension: maxDimension)
+        return renderPreviewPair(baseCGImage: baseCG, grading: grading, lutLibrary: lutLibrary)
+    }
 
-        let baseCI = CIImage(cgImage: baseCG)
+    /// Loads a downscaled base CGImage once (for photo or video keyframe) on a background queue.
+    public static func loadPreviewBaseCGImage(
+        sourceURL: URL?,
+        isVideo: Bool,
+        maxDimension: CGFloat = 520
+    ) -> CGImage {
+        if let url = sourceURL {
+            if isVideo {
+                if let frame = extractVideoPreviewFrame(from: url, maxDimension: maxDimension) {
+                    return frame
+                }
+            } else if let loaded = loadThumbnailCGImage(from: url, maxDimension: maxDimension) {
+                return loaded
+            }
+        }
+        return makeCalibrationSampleCGImage(width: 520, height: 320)
+    }
+
+    /// Applies CST/LUT grading directly onto an already-decoded preview CGImage without re-reading disk.
+    public static func renderPreviewPair(
+        baseCGImage: CGImage,
+        grading: ColorGradingConfig,
+        lutLibrary: LUTLibrary = .shared
+    ) -> (before: CGImage, after: CGImage) {
+        let baseCI = CIImage(cgImage: baseCGImage)
         let filters = (try? ColorPipeline.makeFilters(grading: grading, lutLibrary: lutLibrary)) ?? []
         let gradedCI = ColorPipeline.apply(filters: filters, to: baseCI)
 
@@ -218,8 +239,57 @@ public enum PhotoLUTProcessor {
             .outputColorSpace: NSNull()
         ])
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        let afterCG = ciContext.createCGImage(gradedCI, from: baseCI.extent, format: .RGBA8, colorSpace: srgb) ?? baseCG
-        return (baseCG, afterCG)
+        let afterCG = ciContext.createCGImage(gradedCI, from: baseCI.extent, format: .RGBA8, colorSpace: srgb) ?? baseCGImage
+        return (baseCGImage, afterCG)
+    }
+
+    /// Extracts a representative video keyframe (approx 20% in, fallback to 0s) as sRGB CGImage for Tab 3 video dyeing preview.
+    public static func extractVideoPreviewFrame(from url: URL, maxDimension: CGFloat = 520) -> CGImage? {
+        let asset = AVAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxDimension, height: maxDimension)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+
+        let durationSec = synchronousAssetDurationSeconds(asset)
+        let candidateTimes: [CMTime] = {
+            if durationSec.isFinite && durationSec > 0.3 {
+                return [
+                    CMTime(seconds: durationSec * 0.2, preferredTimescale: 600),
+                    CMTime.zero
+                ]
+            }
+            return [CMTime.zero]
+        }()
+
+        for t in candidateTimes {
+            if let cg = try? generator.copyCGImage(at: t, actualTime: nil) {
+                return normalizeCGImageToSRGB(cg) ?? cg
+            }
+        }
+        return nil
+    }
+
+    private static func synchronousAssetDurationSeconds(_ asset: AVAsset) -> Double {
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var seconds: Double = 0 }
+        let box = Box()
+        Task.detached {
+            if let dur = try? await asset.load(.duration) {
+                box.seconds = CMTimeGetSeconds(dur)
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 2.0)
+        return box.seconds
+    }
+
+    private static func normalizeCGImageToSRGB(_ cg: CGImage) -> CGImage? {
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ci = CIImage(cgImage: cg)
+        let ctx = CIContext(options: nil)
+        return ctx.createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: srgb)
     }
 
     private static func loadThumbnailCGImage(from url: URL, maxDimension: CGFloat) -> CGImage? {

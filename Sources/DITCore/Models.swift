@@ -177,6 +177,8 @@ public struct ScanResult: Codable, Sendable {
     public let detectedModelRaw: String?
     public let detectedModelToken: String?
     public var customAlias: String?
+    public let detectedVideoColorSpace: ColorSpaceProfile
+    public let detectedVideoColorReason: String
     public let rootPath: String
     public let volumeUUID: String
     public let volumeName: String
@@ -193,6 +195,8 @@ public struct ScanResult: Codable, Sendable {
         detectedModelRaw: String? = nil,
         detectedModelToken: String? = nil,
         customAlias: String? = nil,
+        detectedVideoColorSpace: ColorSpaceProfile? = nil,
+        detectedVideoColorReason: String? = nil,
         rootPath: String,
         volumeUUID: String,
         volumeName: String,
@@ -203,11 +207,15 @@ public struct ScanResult: Codable, Sendable {
         batches: [String],
         fingerprint: String
     ) {
+        let resolvedVendor = vendor ?? device.vendor
+        let fallbackColor = ColorSpaceProfile.recommendedInput(for: resolvedVendor, modelToken: detectedModelToken)
         self.device = device
-        self.vendor = vendor ?? device.vendor
+        self.vendor = resolvedVendor
         self.detectedModelRaw = detectedModelRaw
         self.detectedModelToken = detectedModelToken
         self.customAlias = customAlias
+        self.detectedVideoColorSpace = detectedVideoColorSpace ?? fallbackColor
+        self.detectedVideoColorReason = detectedVideoColorReason ?? (fallbackColor == .rec709 ? "标准 Rec.709" : "设备识别：\(fallbackColor.shortBadge)")
         self.rootPath = rootPath
         self.volumeUUID = volumeUUID
         self.volumeName = volumeName

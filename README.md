@@ -37,7 +37,7 @@
 | :---: | :---: |
 | ![Disconnected Carousel](docs/screenshots/tab1-disconnected-carousel.png) | ![Pocket 4 Connected](docs/screenshots/tab1-pocket4-connected.png) |
 
-| 多机并发识别 · 动态卡片 + 全量 MD5 校验流水线 | 二级页面 · 全厂商 CST & ProRes 转码台 | 三级页面 · LUT 调色与照片套色工作台 |
+| 多机并发识别 · 多卡独立自动匹配 709 | 二级页面 · 转码还原与技术 CST 工作台 | 三级页面 · 风格染色工作台（照片 & 视频） |
 | :---: | :---: | :---: |
 | ![Multi Device Import](docs/screenshots/tab1-multi-device-import.png) | ![ProRes Log3G10 Transcode](docs/screenshots/tab2-prores-log3g10-transcode.png) | ![LUT Studio](docs/screenshots/tab3-lut-studio.png) |
 
@@ -60,23 +60,22 @@
 - **已完结任务**：仅在当次打开期间显示，退出软件重新打开后界面清爽归零（`~/Library/Logs/DITAutoImport/` 仍持久保存每次时间戳日志与 `--apply` 废纸篓回滚脚本）。
 - **中断待续传任务**：若拷贝中途拔卡或退出，`.partial` 暂存目录与 `journal.json` 持久保留，重启软件仍清晰可见；重新插卡自动校验已完成文件并仅续传剩余部分，也可点击「继续续传」。
 
-### 3. 全厂商色彩空间转换 (CST) · 专业转码 · 照片 LUT 调色
-- **Apple ProRes 全系列 (`.mov`)**：`ProRes 422 Proxy` · `ProRes 422 LT` · `ProRes 422` · `ProRes 422 HQ` · `ProRes 4444` · `ProRes 4444 XQ`（原生 CoreImage 16-bit half-float + AVFoundation GPU 编码）
-- **多厂商色彩空间转换（输入 × 输出解耦）**：
-  - 预设全厂商输入空间：`Sony S-Log3.Cine / S-Log3 / S-Log2` · `DJI D-Log M / D-Log` · `Canon C-Log3 / C-Log2 / C-Log` · `Fujifilm F-Log2 / F-Log` · `Panasonic V-Log` · `Apple Log` · `Nikon N-Log` · `BMD Film Gen 5` · `ARRI LogC3 / LogC4` · `RED Log3G10`
-  - 默认直出 **`Rec.709`（含高光滚降）**；勾选 **「进阶」** 可直接转换至 **`RED Log3G10 / RWG`、`DaVinci Wide Gamut`、`ARRI LogC3/C4`、`ACEScct`** 或任意厂商 Log 互转
-- **统一 LUT 库与照片导出套 LUT (`LUT 调色`)**：
-  - 内置 4 款胶片/风格 LUT（Kodak 2383 暖调 / 青橙 / 清冷纪实 / 黑白）并支持持久导入自定义 `.cube` 3D LUT 与 `0%–100%` 强度调节、实时前后对比预览
-  - 导卡页面检测到照片时自动询问是否套用 LUT，支持 **`仅处理 JPG / HEIC`**、**`仅解 RAW (CIRAWFilter)`**、**`JPG 与 RAW 同时处理`** 三种策略；成片保留完整 EXIF 并写入 `/lut` 子目录，原片绝不改动
-- **HandBrake 1.11.2 开源扩展编码**：`Avid DNxHR (LB/SQ/HQ/HQX 10-bit/444)` · `H.265 Apple VideoToolbox 10-bit` · `x265 10-bit / 12-bit` · `x264 10-bit` · `SVT-AV1 10-bit` · `VP9 10-bit` · `FFV1 数学无损`。
-- **导卡即转码 / 导卡即套色**：在导卡页面检测到视频或照片时，可直接选择目标编码、Log 还原方案或 LUT；安全校验归档完毕后自动输出至对应目录 `/transcoded` 与 `/lut` 子文件夹（源卡依旧 100% 只读）。
+### 3. 「色彩还原」与「风格染色」两套清晰独立体系
+- **导卡页（安全归档 + 自动识别视频 709 还原）**：
+  - 检测到视频素材后，自动识别单张卡的视频色彩模式（包括读取 Sony `M4ROOT/CLIP/*.XML` 的 `CaptureGammaEquation` 与 DJI/Canon/Fuji/Lumix 机型曲线），多卡同步导入时各自匹配独立色彩曲线，一键直出标准 **`Rec.709`** 至 `/transcoded`。
+- **转码还原页 (`转码还原` · ProRes 全系 + 技术 CST)**：
+  - **Apple ProRes 全系列 (`.mov`)**：`ProRes 422 Proxy` · `ProRes 422 LT` · `ProRes 422` · `ProRes 422 HQ` · `ProRes 4444` · `ProRes 4444 XQ`（原生 CoreImage 16-bit half-float + AVFoundation GPU 编码）
+  - **多厂商技术色彩空间转换 (CST)**：预设 22 种配置，默认将厂商 Log 还原至 **`Rec.709`（含高光滚降）**；勾选 **「进阶」** 可直接互转至 **`RED Log3G10 / RWG`、`DaVinci Wide Gamut`、`ARRI LogC3/C4`、`ACEScct`**。
+  - **HandBrake 1.11.2 扩展编码**：`Avid DNxHR (LB/SQ/HQ/HQX 10-bit/444)` · `H.265 Apple VideoToolbox 10-bit` · `x265 10-bit / 12-bit` · `x264 10-bit` · `SVT-AV1 10-bit` · `VP9 10-bit` · `FFV1 数学无损`。
+- **风格染色页 (`风格染色` · 照片 + 视频统一创意 LUT 工作台)**：
+  - 左侧独立染色页面，同时支持 **`照片染色`**（JPG / HEIC / RAW `CIRAWFilter`，支持 `仅 JPG` / `仅解 RAW` / `JPG+RAW` 策略与完整 EXIF 保留）与 **`视频染色`**（MP4 / MOV / MXF → ProRes / H.265 10-bit），内置 4 款原创胶片 LUT 并支持持久导入 `.cube` 3D LUT、强度调节与异步零卡顿实时前后对比预览（参见 ![Video Dyeing](docs/screenshots/tab3-video-dye.png)），原片 100% 只读保留。
 
 ---
 
 ## 安装使用 Installation
 
 ### 方式 A：直接下载 `.dmg` 安装（推荐 · Apple Silicon & Intel 通用）
-1. 前往本仓库 [Releases](../../releases) 下载最新的 **`DITAutoImport-v1.3.0-Universal.dmg`**，双击挂载后将 **`DITAutoImport.app`** 拖入右侧 **`Applications`** 文件夹即可。
+1. 前往本仓库 [Releases](../../releases) 下载最新的 **`DITAutoImport-v1.4.0-Universal.dmg`**，双击挂载后将 **`DITAutoImport.app`** 拖入右侧 **`Applications`** 文件夹即可。
 2. **首次打开若遇到 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」**：
    因开源个人项目未配置付费 Apple 公证签名，执行以下任一操作放行一次即可：
    ```bash

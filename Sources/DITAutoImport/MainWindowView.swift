@@ -1,65 +1,6 @@
 import SwiftUI
 import DITCore
 
-// Braun Ceramic White recessed tray modifier
-private struct RecessedSlotModifier: ViewModifier {
-    var cornerRadius: CGFloat = 11
-    var isSelected: Bool = false
-
-    private let slotFill = Color(red: 0.925, green: 0.918, blue: 0.898) // #ECEAE5
-    private let braunOrange = Color(red: 0.878, green: 0.337, blue: 0.106) // #E0561B
-
-    func body(content: Content) -> some View {
-        content
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(slotFill)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                isSelected ? braunOrange.opacity(0.68) : Color(red: 0.80, green: 0.785, blue: 0.75),
-                                Color.white.opacity(0.95)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: isSelected ? 1.5 : 1.0
-                    )
-            )
-    }
-}
-
-// Raised white ceramic card modifier
-private struct CeramicCardModifier: ViewModifier {
-    var cornerRadius: CGFloat = 10
-
-    func body(content: Content) -> some View {
-        content
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color(red: 0.980, green: 0.976, blue: 0.965)) // #FAF9F6
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color(red: 0.875, green: 0.867, blue: 0.843), lineWidth: 1)
-            )
-            .shadow(color: Color.black.opacity(0.06), radius: 4, x: 0, y: 2)
-    }
-}
-
-private extension View {
-    func recessedSlot(cornerRadius: CGFloat = 11, isSelected: Bool = false) -> some View {
-        modifier(RecessedSlotModifier(cornerRadius: cornerRadius, isSelected: isSelected))
-    }
-
-    func ceramicCard(cornerRadius: CGFloat = 10) -> some View {
-        modifier(CeramicCardModifier(cornerRadius: cornerRadius))
-    }
-}
-
 private struct ProductShowcaseItem: Identifiable {
     let id: String
     let assetKey: String
@@ -187,7 +128,7 @@ struct MainWindowView: View {
             }
             .padding(.bottom, 16)
         }
-        .frame(width: 74)
+        .frame(width: 78)
         .frame(maxHeight: .infinity)
         .background(sidebarBg)
     }
@@ -220,8 +161,10 @@ struct MainWindowView: View {
                         .font(.system(size: 17, weight: active ? .semibold : .regular))
                         .foregroundColor(active ? braunOrange : textSecondary)
                     Text(tab.title)
-                        .font(active ? DITFont.semibold(11.5) : DITFont.medium(11.5))
+                        .font(active ? DITFont.semibold(11) : DITFont.medium(11))
                         .foregroundColor(active ? textPrimary : textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
@@ -238,8 +181,8 @@ struct MainWindowView: View {
         let titleText: String = {
             switch state.activeTab {
             case .ditImport: return "DIT Auto Import"
-            case .transcode: return "ProRes · 全厂商色彩空间 CST · HandBrake 转码工作台"
-            case .lutStudio: return "LUT 调色与照片套色工作台"
+            case .transcode: return "转码与技术色彩还原 (ProRes · CST)"
+            case .lutStudio: return "风格染色工作台 · LUT 创意调色"
             }
         }()
 
@@ -319,8 +262,7 @@ struct MainWindowView: View {
     // MARK: - Left Column (Product Showcase / Connected Devices + Note + Preview + Dest + Video Prompt)
 
     private var leftColumn: some View {
-        let dualPrompt = (state.selectedVideoCount > 0 && state.selectedPhotoCount > 0)
-        return VStack(alignment: .leading, spacing: dualPrompt ? 8 : 11) {
+        VStack(alignment: .leading, spacing: 11) {
             deviceTraysSection
             tripNoteSlot
             folderPreviewStrip
@@ -328,10 +270,6 @@ struct MainWindowView: View {
 
             if state.selectedVideoCount > 0 {
                 videoTranscodeOptionCard
-            }
-
-            if state.selectedPhotoCount > 0 {
-                photoLUTOptionCard
             }
 
             Spacer(minLength: 0)
@@ -907,13 +845,50 @@ struct MainWindowView: View {
         return false
     }
 
-    // Inline Video Detection -> Auto-Transcode Card (Point 7 + Full Vendor CST)
+    // Inline Video Auto-Detection -> Standard Rec.709 Restoration Card (Unified Braun Controls)
     private var videoTranscodeOptionCard: some View {
         let importCodecOptions: [TranscodeCodecPreset] = [
-            .prores422HQ, .prores422, .prores422LT, .prores422Proxy, .prores4444,
+            .prores422, .prores422HQ, .prores422LT, .prores422Proxy, .prores4444,
             .vtH265_10bit, .vtH264, .dnxhrHQX
         ]
-        let colorLabel = state.importVideoGrading.shortBadge
+
+        let codecDropdownOptions = importCodecOptions.map {
+            BraunDropdownOption(value: $0, title: $0.displayName, badge: $0.defaultContainer.displayName)
+        }
+
+        let autoTitle: String = {
+            let scans = state.selectedScans
+            if scans.count == 1, let first = scans.first {
+                return "自动识别（\(first.detectedVideoColorReason)）"
+            }
+            return "自动识别（按卡各自匹配）"
+        }()
+
+        var colorSections: [BraunDropdownSection<ColorSpaceProfile?>] = [
+            BraunDropdownSection(
+                id: "auto",
+                title: "智能检测（推荐）",
+                options: [
+                    BraunDropdownOption<ColorSpaceProfile?>(
+                        value: nil,
+                        title: autoTitle,
+                        subtitle: "多卡同步导入时分别应用各自色彩曲线",
+                        badge: "AUTO"
+                    )
+                ]
+            )
+        ]
+        for group in ColorSpaceVendorGroup.allCases {
+            let profiles = ColorSpaceProfile.profiles(in: group)
+            let opts = profiles.map { profile in
+                BraunDropdownOption<ColorSpaceProfile?>(
+                    value: profile,
+                    title: profile.displayName,
+                    badge: profile.shortBadge
+                )
+            }
+            colorSections.append(BraunDropdownSection(id: group.id, title: group.displayName, options: opts))
+        }
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -921,218 +896,71 @@ struct MainWindowView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(braunOrange)
 
-                Text("检测到 \(state.selectedVideoCount) 个视频素材 · 导出时是否同步转码？")
+                Text("检测到 \(state.selectedVideoCount) 个视频 · 还原标准 Rec.709？")
                     .font(DITFont.medium(12))
                     .foregroundColor(textPrimary)
                     .lineLimit(1)
 
                 Spacer()
 
-                HStack(spacing: 4) {
-                    optionPillButton("仅原片归档", active: !state.autoTranscodeOnImport) {
-                        state.autoTranscodeOnImport = false
-                    }
-                    optionPillButton("同步转码", active: state.autoTranscodeOnImport) {
-                        state.autoTranscodeOnImport = true
-                    }
+                BraunSegmentedControl(
+                    items: [
+                        BraunSegmentItem(value: false, title: "仅原片归档"),
+                        BraunSegmentItem(value: true, title: "还原 Rec.709")
+                    ],
+                    selection: state.autoTranscodeOnImport,
+                    style: .compactPills,
+                    isDisabled: state.isJobRunning
+                ) { enabled in
+                    state.autoTranscodeOnImport = enabled
                 }
             }
 
             if state.autoTranscodeOnImport {
                 HStack(spacing: 7) {
-                    if state.isSnapshotPreview {
-                        compactSlotPill(prefix: "格式", value: state.importTranscodeCodec.shortBadge)
-                        compactSlotPill(prefix: "色彩", value: colorLabel, highlight: state.importVideoGrading.isActive)
-                    } else {
-                        Menu {
-                            ForEach(importCodecOptions) { codec in
-                                Button(codec.displayName) {
-                                    state.importTranscodeCodec = codec
-                                }
-                            }
-                        } label: {
-                            compactSlotPill(prefix: "格式", value: state.importTranscodeCodec.shortBadge)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .disabled(state.isJobRunning)
+                    BraunDropdown(
+                        displayValue: state.importDetectedColorSummary,
+                        selection: state.importVideoColorOverride,
+                        sections: colorSections,
+                        style: .compactPill(prefix: "源色彩", highlight: true),
+                        isDisabled: state.isJobRunning,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 315
+                    ) { chosen in
+                        state.importVideoColorOverride = chosen
+                    }
 
-                        Menu {
-                            Button("保持原片色彩") {
-                                state.importVideoGrading.enableCST = false
-                            }
-                            Divider()
-                            ForEach(ColorSpaceVendorGroup.allCases) { group in
-                                Section(group.displayName) {
-                                    ForEach(ColorSpaceProfile.profiles(in: group)) { profile in
-                                        Button("\(profile.displayName) → \(state.importVideoGrading.effectiveOutputSpace.shortBadge)") {
-                                            state.importVideoGrading.enableCST = true
-                                            state.importVideoGrading.inputSpace = profile
-                                        }
-                                    }
-                                }
-                            }
-                            Divider()
-                            Menu("进阶输出空间 (\(state.importVideoGrading.effectiveOutputSpace.shortBadge))") {
-                                Button("默认还原 Rec.709") {
-                                    state.importVideoGrading.advancedOutputEnabled = false
-                                    state.importVideoGrading.outputSpace = .rec709
-                                }
-                                Divider()
-                                ForEach(ColorSpaceProfile.advancedOutputProfiles) { outSpace in
-                                    Button(outSpace.displayName) {
-                                        state.importVideoGrading.enableCST = true
-                                        state.importVideoGrading.advancedOutputEnabled = (outSpace != .rec709)
-                                        state.importVideoGrading.outputSpace = outSpace
-                                    }
-                                }
-                            }
-                        } label: {
-                            compactSlotPill(prefix: "色彩", value: colorLabel, highlight: state.importVideoGrading.isActive)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .disabled(state.isJobRunning)
+                    BraunDropdown(
+                        displayValue: state.importTranscodeCodec.shortBadge,
+                        selection: state.importTranscodeCodec,
+                        options: codecDropdownOptions,
+                        style: .compactPill(prefix: "编码"),
+                        isDisabled: state.isJobRunning,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 300
+                    ) { codec in
+                        state.importTranscodeCodec = codec
                     }
 
                     Spacer()
 
-                    Text("输出至 /transcoded")
-                        .font(DITFont.regular(10.5))
-                        .foregroundColor(textSecondary)
+                    HStack(spacing: 4) {
+                        Circle().fill(statusGreen).frame(width: 5.5, height: 5.5)
+                        Text("→ Rec.709 · /transcoded")
+                            .font(DITFont.medium(10.5))
+                            .foregroundColor(textSecondary)
+                            .lineLimit(1)
+                    }
                 }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 8.5)
         .ceramicCard(cornerRadius: 10)
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(state.autoTranscodeOnImport ? braunOrange.opacity(0.45) : Color.clear, lineWidth: 1)
         )
-    }
-
-    // Inline Photo Detection -> Auto-LUT Export Card
-    private var photoLUTOptionCard: some View {
-        let lutName = LUTLibrary.shared.lutName(for: state.importPhotoGrading.lutID)
-        let pct = Int((state.importPhotoGrading.lutIntensity * 100).rounded())
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "camera.filters")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(braunOrange)
-
-                Text("检测到 \(state.selectedPhotoCount) 张照片（JPG \(state.selectedJPGPhotoCount) · RAW \(state.selectedRAWPhotoCount)）· 导出时套 LUT？")
-                    .font(DITFont.medium(12))
-                    .foregroundColor(textPrimary)
-                    .lineLimit(1)
-
-                Spacer()
-
-                HStack(spacing: 4) {
-                    optionPillButton("仅原片归档", active: !state.autoPhotoLUTOnImport) {
-                        state.autoPhotoLUTOnImport = false
-                    }
-                    optionPillButton("套用 LUT", active: state.autoPhotoLUTOnImport) {
-                        state.autoPhotoLUTOnImport = true
-                    }
-                }
-            }
-
-            if state.autoPhotoLUTOnImport {
-                HStack(spacing: 7) {
-                    if state.isSnapshotPreview {
-                        compactSlotPill(prefix: "LUT", value: lutName, highlight: true)
-                        compactSlotPill(prefix: "强度", value: "\(pct)%")
-                        compactSlotPill(prefix: "策略", value: state.importPhotoLUTStrategy.shortLabel)
-                    } else {
-                        Menu {
-                            ForEach(state.availableLUTs) { lut in
-                                Button("\(lut.name) (\(lut.category))") {
-                                    state.importPhotoGrading.lutID = lut.id
-                                }
-                            }
-                            Divider()
-                            Button("导入新的 .cube LUT…") {
-                                state.onImportCubeLUT?("importPhoto")
-                            }
-                        } label: {
-                            compactSlotPill(prefix: "LUT", value: lutName, highlight: true)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .disabled(state.isJobRunning)
-
-                        Menu {
-                            ForEach([0.4, 0.65, 0.85, 1.0], id: \.self) { val in
-                                Button("\(Int((val * 100).rounded()))%") {
-                                    state.importPhotoGrading.lutIntensity = val
-                                }
-                            }
-                        } label: {
-                            compactSlotPill(prefix: "强度", value: "\(pct)%")
-                        }
-                        .menuStyle(.borderlessButton)
-                        .disabled(state.isJobRunning)
-
-                        Menu {
-                            ForEach(PhotoLUTTargetStrategy.allCases) { strat in
-                                Button(strat.displayName) {
-                                    state.importPhotoLUTStrategy = strat
-                                }
-                            }
-                        } label: {
-                            compactSlotPill(prefix: "策略", value: state.importPhotoLUTStrategy.shortLabel)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .disabled(state.isJobRunning)
-                    }
-
-                    Spacer()
-
-                    Text("保存至 /lut")
-                        .font(DITFont.regular(10.5))
-                        .foregroundColor(textSecondary)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .ceramicCard(cornerRadius: 10)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(state.autoPhotoLUTOnImport ? braunOrange.opacity(0.45) : Color.clear, lineWidth: 1)
-        )
-    }
-
-    private func compactSlotPill(prefix: String, value: String, highlight: Bool = false) -> some View {
-        HStack(spacing: 4) {
-            Text(prefix)
-                .font(DITFont.regular(10.5))
-                .foregroundColor(textSecondary)
-            Text(value)
-                .font(DITFont.semibold(11))
-                .foregroundColor(highlight ? braunOrange : textPrimary)
-                .lineLimit(1)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 8.5, weight: .semibold))
-                .foregroundColor(textSecondary)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .recessedSlot(cornerRadius: 7)
-    }
-
-    private func optionPillButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(active ? DITFont.semibold(11) : DITFont.regular(11))
-                .foregroundColor(active ? .white : textSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(active ? braunOrange : slotBg)
-                .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(state.isJobRunning)
     }
 
     // MARK: - Right Column (Pipeline + Tasks + Bottom Centered Primary CTA)
@@ -1146,18 +974,29 @@ struct MainWindowView: View {
     }
 
     private var primaryImportButtonRow: some View {
-        HStack {
-            Spacer()
-            NanoButton(
-                state.isJobRunning ? "正在执行安全导入与校验…" : "开始安全导入",
-                variant: .primary,
-                isEnabled: state.canStartImport,
-                fullWidth: true
-            ) {
-                state.onStartImport?(state.selectedScans, state.sanitizedNote, state.destURL)
+        VStack(spacing: 5) {
+            HStack {
+                Spacer()
+                NanoButton(
+                    state.isJobRunning
+                        ? (state.isRestoringVideosOnImport ? "正在还原标准 Rec.709…" : "正在执行安全导入与校验…")
+                        : "开始安全导入",
+                    variant: .primary,
+                    isEnabled: state.canStartImport,
+                    fullWidth: true
+                ) {
+                    state.onStartImport?(state.selectedScans, state.sanitizedNote, state.destURL)
+                }
+                .frame(width: 272)
+                Spacer()
             }
-            .frame(width: 272)
-            Spacer()
+
+            if let reason = state.importDisabledReason {
+                Text(reason)
+                    .font(DITFont.regular(11))
+                    .foregroundColor(textSecondary)
+                    .lineLimit(1)
+            }
         }
         .padding(.top, 2)
     }
@@ -1191,9 +1030,33 @@ struct MainWindowView: View {
                     .foregroundColor(textSecondary)
                     .lineLimit(1)
                 Spacer()
-                if state.totalFiles > 0 {
+                if state.isRestoringVideosOnImport {
+                    NanoButton("跳过剩余还原", variant: .secondary) {
+                        state.onCancelImportRestore?()
+                    }
+                } else if state.totalFiles > 0 {
                     Text("拷贝 \(state.copiedCount)/\(state.totalFiles) · 校验 \(state.verifiedCount) · 实况 \(state.liveCompleted)/\(state.liveTotal)")
                         .font(DITFont.medium(11))
+                        .foregroundColor(textPrimary)
+                }
+            }
+
+            if state.isRestoringVideosOnImport {
+                HStack(spacing: 8) {
+                    Text("Rec.709 同步还原")
+                        .font(DITFont.semibold(10.5))
+                        .foregroundColor(braunOrange)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color(red: 0.88, green: 0.87, blue: 0.845))
+                            Capsule()
+                                .fill(statusGreen)
+                                .frame(width: max(state.importRestoreProgress > 0 ? 10 : 0, geo.size.width * CGFloat(state.importRestoreProgress)))
+                        }
+                    }
+                    .frame(height: 6)
+                    Text(String(format: "%.0f%%", state.importRestoreProgress * 100))
+                        .font(DITFont.semibold(10.5))
                         .foregroundColor(textPrimary)
                 }
             }

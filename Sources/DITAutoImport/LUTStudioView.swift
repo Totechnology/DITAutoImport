@@ -6,17 +6,39 @@ import DITCore
 struct LUTStudioView: View {
     @ObservedObject var state: AppState
     @State private var isDropTargeted = false
-    @State private var previewMode: Int = 0 // 0: 左右对比, 1: 原图, 2: 套色后
+    @State private var previewMode: Int = 0 // 0: 左右对比, 1: 原片, 2: 染色后
 
-    private let windowBg = Color(red: 0.957, green: 0.953, blue: 0.937)      // #F4F3EF
-    private let dividerLine = Color(red: 0.875, green: 0.867, blue: 0.843)   // #DFDDD7
-    private let slotFill = Color(red: 0.925, green: 0.918, blue: 0.898)      // #ECEAE5
-    private let cardFill = Color(red: 0.980, green: 0.976, blue: 0.965)      // #FAF9F6
-    private let textPrimary = Color(red: 0.114, green: 0.114, blue: 0.122)   // #1D1D1F
-    private let textSecondary = Color(red: 0.44, green: 0.43, blue: 0.40)    // #706E67
-    private let braunOrange = Color(red: 0.878, green: 0.337, blue: 0.106)   // #E0561B
-    private let statusGreen = Color(red: 0.13, green: 0.65, blue: 0.34)
-    private let alertRed = Color(red: 0.85, green: 0.22, blue: 0.16)
+    // Cached async preview state (fixes Bug A: zero main-thread CIContext decoding during UI redraws)
+    @State private var cachedSourceKey: String = ""
+    @State private var cachedBaseCG: CGImage?
+    @State private var cachedBeforeCG: CGImage?
+    @State private var cachedAfterCG: CGImage?
+
+    private let windowBg = BraunTheme.windowBg
+    private let dividerLine = BraunTheme.borderLight
+    private let slotFill = BraunTheme.slotFill
+    private let cardFill = BraunTheme.cardFill
+    private let textPrimary = BraunTheme.textPrimary
+    private let textSecondary = BraunTheme.textSecondary
+    private let braunOrange = BraunTheme.braunOrange
+    private let statusGreen = BraunTheme.statusGreen
+    private let alertRed = BraunTheme.alertRed
+
+    private var activeMediaURL: URL? {
+        state.dyeMediaMode == .photo ? state.previewPhotoURL : state.previewVideoURL
+    }
+
+    private var previewRenderKey: String {
+        let mode = state.dyeMediaMode.rawValue
+        let path = activeMediaURL?.path ?? "calibration_sample"
+        let lut = state.dyeLUTID ?? "none"
+        let pct = Int((state.dyeLUTIntensity * 100).rounded())
+        return "\(mode)|\(path)|\(lut)|\(pct)"
+    }
+
+    private var currentBusy: Bool {
+        state.dyeMediaMode == .photo ? state.isProcessingPhotos : state.isProcessingVideoDye
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -31,57 +53,115 @@ struct LUTStudioView: View {
 
             rightSettingsColumn
                 .padding(20)
-                .frame(width: 422)
+                .frame(width: 432)
                 .frame(maxHeight: .infinity, alignment: .top)
+        }
+        .task(id: previewRenderKey) {
+            await refreshPreviewAsync()
         }
     }
 
-    // MARK: - Left Column: Live Before/After Preview + Batch Photo Queue
+    private func refreshPreviewAsync() async {
+        guard !state.isSnapshotPreview else { return }
+        let mode = state.dyeMediaMode
+        let sourceURL = activeMediaURL
+        let grading = state.dyeGradingConfig
+        let srcKey = "\(mode.rawValue)|\(sourceURL?.path ?? "sample")"
+
+        let base: CGImage
+        if srcKey == cachedSourceKey, let existing = cachedBaseCG {
+            base = existing
+        } else {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                PhotoLUTProcessor.loadPreviewBaseCGImage(
+                    sourceURL: sourceURL,
+                    isVideo: mode == .video,
+                    maxDimension: 520
+                )
+            }.value
+            if Task.isCancelled { return }
+            cachedSourceKey = srcKey
+            cachedBaseCG = loaded
+            base = loaded
+        }
+
+        let pair = await Task.detached(priority: .userInitiated) {
+            PhotoLUTProcessor.renderPreviewPair(baseCGImage: base, grading: grading)
+        }.value
+        if Task.isCancelled { return }
+        cachedBeforeCG = pair.before
+        cachedAfterCG = pair.after
+    }
+
+    private func currentPreviewImages() -> (before: CGImage, after: CGImage) {
+        if state.isSnapshotPreview {
+            let base = PhotoLUTProcessor.loadPreviewBaseCGImage(
+                sourceURL: activeMediaURL,
+                isVideo: state.dyeMediaMode == .video,
+                maxDimension: 520
+            )
+            return PhotoLUTProcessor.renderPreviewPair(baseCGImage: base, grading: state.dyeGradingConfig)
+        }
+        if let b = cachedBeforeCG, let a = cachedAfterCG {
+            return (b, a)
+        }
+        let fallback = PhotoLUTProcessor.makeCalibrationSampleCGImage(width: 520, height: 320)
+        return (fallback, fallback)
+    }
+
+    // MARK: - Left Column: Live Before/After Preview + Active Dye Queue
 
     private var leftWorkbenchColumn: some View {
         VStack(alignment: .leading, spacing: 12) {
             previewCard
-            photoQueueSection
+            mediaQueueSection
         }
     }
 
     private var previewCard: some View {
-        let pair = PhotoLUTProcessor.renderPreviewPair(
-            sourceURL: state.previewPhotoURL,
-            grading: state.photoLUTGrading
-        )
-        let lutName = LUTLibrary.shared.lutName(for: state.photoLUTGrading.lutID)
-        let activeBadge: String = {
-            if state.photoLUTGrading.hasActiveCST {
-                return "\(state.photoLUTGrading.inputSpace.shortBadge)→\(state.photoLUTGrading.effectiveOutputSpace.shortBadge) + \(lutName)"
-            }
-            return "\(lutName) · \(Int((state.photoLUTGrading.lutIntensity * 100).rounded()))%"
-        }()
+        let pair = currentPreviewImages()
+        let lutName = LUTLibrary.shared.lutName(for: state.dyeLUTID)
+        let badge = state.dyeLUTID == nil
+            ? "未选 LUT"
+            : "\(lutName) · \(Int((state.dyeLUTIntensity * 100).rounded()))%"
+        let isVideoMode = (state.dyeMediaMode == .video)
 
         return VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Text("实时 LUT 预览")
+                Text(isVideoMode ? "视频帧 LUT 预览" : "照片实时 LUT 预览")
                     .font(DITFont.semibold(13.5))
                     .foregroundColor(textPrimary)
 
-                Text(activeBadge)
-                    .font(DITFont.medium(10.5))
+                Text(badge)
+                    .font(DITFont.medium(10))
                     .foregroundColor(braunOrange)
-                    .padding(.horizontal, 8)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 3)
                     .background(braunOrange.opacity(0.10))
                     .clipShape(Capsule())
 
                 Spacer()
 
-                HStack(spacing: 4) {
-                    previewModePill("左右对比", tag: 0)
-                    previewModePill("原图", tag: 1)
-                    previewModePill("套色后", tag: 2)
+                BraunSegmentedControl(
+                    items: [
+                        BraunSegmentItem(value: 0, title: "左右对比"),
+                        BraunSegmentItem(value: 1, title: isVideoMode ? "原帧" : "原图"),
+                        BraunSegmentItem(value: 2, title: "染色后")
+                    ],
+                    selection: previewMode,
+                    style: .compactPills
+                ) { mode in
+                    previewMode = mode
                 }
 
-                NanoButton("换样片", variant: .secondary, isEnabled: !state.isProcessingPhotos) {
-                    state.onPickPreviewPhoto?()
+                NanoButton(isVideoMode ? "换视频" : "换样片", variant: .secondary, isEnabled: !currentBusy) {
+                    if isVideoMode {
+                        state.onPickPreviewVideo?()
+                    } else {
+                        state.onPickPreviewPhoto?()
+                    }
                 }
             }
 
@@ -146,45 +226,29 @@ struct LUTStudioView: View {
             .frame(height: 186)
         }
         .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(cardFill)
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
-        )
-        .shadow(color: Color.black.opacity(0.05), radius: 3, y: 1)
+        .ceramicCard(cornerRadius: 12)
     }
 
-    private func previewModePill(_ title: String, tag: Int) -> some View {
-        let active = (previewMode == tag)
-        return Button(action: { previewMode = tag }) {
-            Text(title)
-                .font(active ? DITFont.semibold(10.5) : DITFont.regular(10.5))
-                .foregroundColor(active ? .white : textSecondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(active ? braunOrange : slotFill)
-                .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
+    private var mediaQueueSection: some View {
+        let isVideo = (state.dyeMediaMode == .video)
+        let isEmpty = isVideo ? state.videoDyeItems.isEmpty : state.photoLUTItems.isEmpty
 
-    private var photoQueueSection: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                Text("照片套 LUT 导出队列")
+                Text(isVideo ? "待染色视频队列" : "待染色照片队列")
                     .font(DITFont.semibold(13.5))
                     .foregroundColor(textPrimary)
 
                 Spacer()
 
-                NanoButton("添加照片", systemImage: "plus", variant: .secondary, isEnabled: !state.isProcessingPhotos) {
-                    state.onAddPhotoLUTFiles?()
+                NanoButton(isVideo ? "添加视频" : "添加照片", systemImage: "plus", variant: .secondary, isEnabled: !currentBusy) {
+                    if isVideo { state.onAddVideoDyeFiles?() } else { state.onAddPhotoLUTFiles?() }
                 }
-                NanoButton("添加目录", systemImage: "folder.badge.plus", variant: .secondary, isEnabled: !state.isProcessingPhotos) {
-                    state.onAddPhotoLUTFolder?()
+                NanoButton("添加目录", systemImage: "folder.badge.plus", variant: .secondary, isEnabled: !currentBusy) {
+                    if isVideo { state.onAddVideoDyeFolder?() } else { state.onAddPhotoLUTFolder?() }
                 }
-                NanoButton("清空", variant: .secondary, isEnabled: !state.isProcessingPhotos && !state.photoLUTItems.isEmpty) {
-                    state.onClearPhotoLUTItems?()
+                NanoButton("清空", variant: .secondary, isEnabled: !currentBusy && !isEmpty) {
+                    if isVideo { state.onClearVideoDyeItems?() } else { state.onClearPhotoLUTItems?() }
                 }
             }
 
@@ -195,65 +259,90 @@ struct LUTStudioView: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(
                                 isDropTargeted ? braunOrange : Color(red: 0.80, green: 0.785, blue: 0.75),
-                                style: state.photoLUTItems.isEmpty
+                                style: isEmpty
                                     ? StrokeStyle(lineWidth: 1.5, dash: [6, 5])
                                     : StrokeStyle(lineWidth: 1)
                             )
                     )
 
-                if state.photoLUTItems.isEmpty {
+                if isEmpty {
                     VStack(spacing: 8) {
-                        Image(systemName: "photo.on.rectangle.angled")
+                        Image(systemName: isVideo ? "film.stack" : "photo.on.rectangle.angled")
                             .font(.system(size: 24, weight: .medium))
                             .foregroundColor(braunOrange)
-                        Text("拖拽 JPG / HEIC / RAW 照片或文件夹到此处")
+                        Text(isVideo ? "拖拽 MP4 / MOV / MXF 视频或目录到此处" : "拖拽 JPG / HEIC / RAW 照片或文件夹到此处")
                             .font(DITFont.medium(13.5))
                             .foregroundColor(textPrimary)
-                        Text("支持 ARW · CR3 · RAF · RW2 · DNG · JPG · HEIC（完整保留 EXIF，不改原图）")
-                            .font(DITFont.regular(11))
-                            .foregroundColor(textSecondary)
+                        Text(
+                            isVideo
+                                ? "纯净风格染色输出 · 可直接渲染标准/已还原素材，不修改源文件"
+                                : "支持 ARW · CR3 · RAF · RW2 · DNG · JPG · HEIC（完整保留 EXIF，不改原图）"
+                        )
+                        .font(DITFont.regular(11))
+                        .foregroundColor(textSecondary)
+                        .multilineTextAlignment(.center)
                     }
                     .padding(20)
-                } else if state.isSnapshotPreview || state.photoLUTItems.count <= 4 {
-                    VStack(spacing: 7) {
-                        ForEach(state.photoLUTItems.prefix(4)) { item in
-                            photoQueueRow(item)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(10)
-                } else {
-                    ScrollView {
+                } else if isVideo {
+                    if state.isSnapshotPreview || state.videoDyeItems.count <= 4 {
                         VStack(spacing: 7) {
-                            ForEach(state.photoLUTItems) { item in
-                                photoQueueRow(item)
+                            ForEach(state.videoDyeItems.prefix(4)) { item in
+                                videoQueueRow(item)
                             }
+                            Spacer(minLength: 0)
                         }
                         .padding(10)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 7) {
+                                ForEach(state.videoDyeItems) { item in
+                                    videoQueueRow(item)
+                                }
+                            }
+                            .padding(10)
+                        }
+                    }
+                } else {
+                    if state.isSnapshotPreview || state.photoLUTItems.count <= 4 {
+                        VStack(spacing: 7) {
+                            ForEach(state.photoLUTItems.prefix(4)) { item in
+                                photoQueueRow(item)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(10)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 7) {
+                                ForEach(state.photoLUTItems) { item in
+                                    photoQueueRow(item)
+                                }
+                            }
+                            .padding(10)
+                        }
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleDrop(providers: providers)
-            }
+            .background(
+                Group {
+                    if !state.isSnapshotPreview {
+                        Color.clear.onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+                            handleDrop(providers: providers, isVideo: isVideo)
+                        }
+                    }
+                }
+            )
         }
     }
 
     private func photoQueueRow(_ item: PhotoLUTQueueItem) -> some View {
-        let dotColor: Color = {
-            switch item.status {
-            case .done: return statusGreen
-            case .running: return braunOrange
-            case .failed: return alertRed
-            case .cancelled, .pending: return Color(red: 0.68, green: 0.67, blue: 0.64)
-            }
-        }()
+        let dotColor = statusDotColor(item.status)
         let matchesStrategy = PhotoLUTProcessor.matches(url: item.sourceURL, strategy: state.photoLUTStrategy)
         let statusLabel: String = {
             if !matchesStrategy && item.status == .pending { return "当前策略跳过" }
             switch item.status {
-            case .pending: return "等待套 LUT"
+            case .pending: return "等待染色"
             case .running: return "GPU 处理中…"
             case .done: return "已导出"
             case .failed: return item.errorMessage ?? "失败"
@@ -295,19 +384,96 @@ struct LUTStudioView: View {
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(cardFill)
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
-        )
+        .ceramicCard(cornerRadius: 8)
     }
 
-    // MARK: - Right Column: Unified LUT Library + Strategy + Export
+    private func videoQueueRow(_ item: TranscodeQueueItem) -> some View {
+        let dotColor = statusDotColor(item.status)
+        let statusLabel: String = {
+            switch item.status {
+            case .pending: return "等待染色"
+            case .running: return String(format: "%.0f%%", item.progress * 100)
+            case .done: return "已导出"
+            case .failed: return item.errorMessage ?? "失败"
+            case .cancelled: return "已停止"
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 9) {
+                Circle().fill(dotColor).frame(width: 7.5, height: 7.5)
+
+                Text("VID")
+                    .font(DITFont.bold(9.5))
+                    .foregroundColor(braunOrange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(braunOrange.opacity(0.12))
+                    .clipShape(Capsule())
+
+                Text(item.fileName)
+                    .font(DITFont.medium(12.5))
+                    .foregroundColor(textPrimary)
+                    .lineLimit(1)
+
+                Spacer()
+
+                Text(statusLabel)
+                    .font(DITFont.regular(11))
+                    .foregroundColor(item.status == .failed ? alertRed : textSecondary)
+                    .lineLimit(1)
+
+                if !state.isProcessingVideoDye {
+                    Button(action: { state.onRemoveVideoDyeItem?(item.id) }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if item.status == .running || item.status == .done {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color(red: 0.89, green: 0.88, blue: 0.86))
+                        Capsule()
+                            .fill(item.status == .done ? statusGreen : braunOrange)
+                            .frame(width: max(8, geo.size.width * CGFloat(item.status == .done ? 1.0 : item.progress)))
+                    }
+                }
+                .frame(height: 4.5)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .ceramicCard(cornerRadius: 8)
+    }
+
+    private func statusDotColor(_ status: TranscodeItemStatus) -> Color {
+        switch status {
+        case .done: return statusGreen
+        case .running: return braunOrange
+        case .failed: return alertRed
+        case .cancelled, .pending: return Color(red: 0.68, green: 0.67, blue: 0.64)
+        }
+    }
+
+    // MARK: - Right Column: Mode Switch + LUT Library + Format Controls + CTA
 
     private var rightSettingsColumn: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
+            BraunSegmentedControl(
+                items: DyeMediaMode.allCases.map { BraunSegmentItem(value: $0, title: $0.title) },
+                selection: state.dyeMediaMode,
+                style: .equalWidthTray,
+                isDisabled: state.isProcessingPhotos || state.isProcessingVideoDye
+            ) { mode in
+                state.dyeMediaMode = mode
+            }
+
             lutLibraryCard
-            photoParametersPanel
+            parametersPanel
             progressCard
             Spacer(minLength: 0)
             exportActionRow
@@ -315,48 +481,43 @@ struct LUTStudioView: View {
     }
 
     private var lutLibraryCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text("LUT 预设库（与视频转码共用）")
+                Text("创意 LUT 风格库（照片 · 视频通用）")
                     .font(DITFont.semibold(13))
                     .foregroundColor(textPrimary)
                 Spacer()
-                NanoButton("导入 .cube", systemImage: "square.and.arrow.down", variant: .secondary, isEnabled: !state.isProcessingPhotos) {
-                    state.onImportCubeLUT?("photo")
+                NanoButton("导入 .cube", systemImage: "square.and.arrow.down", variant: .secondary, isEnabled: !currentBusy) {
+                    state.onImportCubeLUT?()
                 }
             }
 
             let items = state.availableLUTs
             Group {
                 if state.isSnapshotPreview || items.count <= 4 {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 5.5) {
                         ForEach(items.prefix(5)) { lut in
                             lutRow(lut)
                         }
                     }
                 } else {
                     ScrollView {
-                        VStack(spacing: 6) {
+                        VStack(spacing: 5.5) {
                             ForEach(items) { lut in
                                 lutRow(lut)
                             }
                         }
                     }
-                    .frame(height: 174)
+                    .frame(height: 158)
                 }
             }
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(cardFill)
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
-        )
-        .shadow(color: Color.black.opacity(0.05), radius: 3, y: 1)
+        .padding(11)
+        .ceramicCard(cornerRadius: 11)
     }
 
     private func lutRow(_ lut: LUTItem) -> some View {
-        let selected = (state.photoLUTGrading.lutID == lut.id)
+        let selected = (state.dyeLUTID == lut.id)
         return HStack(spacing: 8) {
             Circle()
                 .fill(selected ? braunOrange : Color(red: 0.78, green: 0.77, blue: 0.74))
@@ -384,7 +545,7 @@ struct LUTStudioView: View {
 
             Spacer()
 
-            if !lut.isBuiltIn && !state.isProcessingPhotos {
+            if !lut.isBuiltIn && !currentBusy {
                 Button(action: { state.onDeleteCustomLUT?(lut.id) }) {
                     Image(systemName: "trash")
                         .font(.system(size: 11))
@@ -394,7 +555,7 @@ struct LUTStudioView: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.vertical, 5.5)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(selected ? braunOrange.opacity(0.08) : slotFill.opacity(0.6))
@@ -405,97 +566,126 @@ struct LUTStudioView: View {
         )
         .contentShape(Rectangle())
         .onTapGesture {
-            if !state.isProcessingPhotos {
-                state.photoLUTGrading.lutID = (selected ? nil : lut.id)
+            if !currentBusy {
+                state.dyeLUTID = (selected ? nil : lut.id)
             }
         }
     }
 
-    private var photoParametersPanel: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            // Intensity control
+    private var parametersPanel: some View {
+        let videoCodecChoices: [TranscodeCodecPreset] = [
+            .prores422HQ, .prores422, .prores422LT, .prores4444,
+            .vtH265_10bit, .vtH264
+        ]
+        let videoCodecOptions = videoCodecChoices.map {
+            BraunDropdownOption(value: $0, title: $0.displayName, badge: $0.defaultContainer.displayName)
+        }
+        let videoResOptions = TranscodeResolutionCap.allCases.map {
+            BraunDropdownOption(value: $0, title: $0.displayName)
+        }
+
+        return VStack(alignment: .leading, spacing: 9) {
+            // Shared LUT Intensity
             HStack {
                 Text("LUT 强度")
                     .font(DITFont.medium(12))
                     .foregroundColor(textSecondary)
                 Spacer()
-                HStack(spacing: 5) {
-                    ForEach([0.4, 0.65, 0.85, 1.0], id: \.self) { val in
-                        let active = abs(state.photoLUTGrading.lutIntensity - val) < 0.05
-                        Button(action: {
-                            if !state.isProcessingPhotos { state.photoLUTGrading.lutIntensity = val }
-                        }) {
-                            Text("\(Int((val * 100).rounded()))%")
-                                .font(active ? DITFont.semibold(11) : DITFont.regular(11))
-                                .foregroundColor(active ? .white : textPrimary)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(active ? braunOrange : cardFill)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .strokeBorder(active ? braunOrange : dividerLine, lineWidth: 1)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
+                BraunSegmentedControl(
+                    items: [0.4, 0.65, 0.85, 1.0].map {
+                        BraunSegmentItem(value: $0, title: "\(Int(($0 * 100).rounded()))%")
+                    },
+                    selection: state.dyeLUTIntensity,
+                    style: .compactPills,
+                    isDisabled: currentBusy
+                ) { val in
+                    state.dyeLUTIntensity = val
                 }
             }
 
-            // JPG / RAW handling strategy
-            HStack {
-                Text("处理策略")
-                    .font(DITFont.medium(12))
-                    .foregroundColor(textSecondary)
-                Spacer()
-                HStack(spacing: 5) {
-                    ForEach(PhotoLUTTargetStrategy.allCases) { strat in
-                        let active = (state.photoLUTStrategy == strat)
-                        Button(action: {
-                            if !state.isProcessingPhotos { state.photoLUTStrategy = strat }
-                        }) {
-                            Text(strat.shortLabel)
-                                .font(active ? DITFont.semibold(11) : DITFont.regular(11))
-                                .foregroundColor(active ? .white : textPrimary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(active ? braunOrange : cardFill)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .strokeBorder(active ? braunOrange : dividerLine, lineWidth: 1)
-                                )
-                        }
-                        .buttonStyle(.plain)
+            if state.dyeMediaMode == .photo {
+                HStack {
+                    Text("处理策略")
+                        .font(DITFont.medium(12))
+                        .foregroundColor(textSecondary)
+                    Spacer()
+                    BraunSegmentedControl(
+                        items: PhotoLUTTargetStrategy.allCases.map {
+                            BraunSegmentItem(value: $0, title: $0.shortLabel)
+                        },
+                        selection: state.photoLUTStrategy,
+                        style: .compactPills,
+                        isDisabled: state.isProcessingPhotos
+                    ) { strat in
+                        state.photoLUTStrategy = strat
                     }
                 }
-            }
 
-            // Export format
-            HStack {
-                Text("导出格式")
-                    .font(DITFont.medium(12))
-                    .foregroundColor(textSecondary)
-                Spacer()
-                HStack(spacing: 5) {
-                    ForEach(PhotoExportFormat.allCases) { fmt in
-                        let active = (state.photoLUTExportFormat == fmt)
-                        Button(action: {
-                            if !state.isProcessingPhotos { state.photoLUTExportFormat = fmt }
-                        }) {
-                            Text(fmt.shortName)
-                                .font(active ? DITFont.semibold(11) : DITFont.regular(11))
-                                .foregroundColor(active ? .white : textPrimary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(active ? braunOrange : cardFill)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .strokeBorder(active ? braunOrange : dividerLine, lineWidth: 1)
-                                )
-                        }
-                        .buttonStyle(.plain)
+                HStack {
+                    Text("导出格式")
+                        .font(DITFont.medium(12))
+                        .foregroundColor(textSecondary)
+                    Spacer()
+                    BraunSegmentedControl(
+                        items: PhotoExportFormat.allCases.map {
+                            BraunSegmentItem(value: $0, title: $0.shortName)
+                        },
+                        selection: state.photoLUTExportFormat,
+                        style: .compactPills,
+                        isDisabled: state.isProcessingPhotos
+                    ) { fmt in
+                        state.photoLUTExportFormat = fmt
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text("视频编码")
+                        .font(DITFont.medium(12))
+                        .foregroundColor(textSecondary)
+                        .frame(width: 66, alignment: .leading)
+
+                    BraunDropdown(
+                        displayValue: state.videoDyeCodec.displayName,
+                        selection: state.videoDyeCodec,
+                        options: videoCodecOptions,
+                        style: .formField,
+                        isDisabled: state.isProcessingVideoDye,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 300
+                    ) { codec in
+                        state.selectVideoDyeCodec(codec)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("封装/分辨率")
+                        .font(DITFont.medium(12))
+                        .foregroundColor(textSecondary)
+                        .frame(width: 66, alignment: .leading)
+
+                    BraunSegmentedControl(
+                        items: state.videoDyeCodec.supportedContainers.map {
+                            BraunSegmentItem(value: $0, title: $0.displayName)
+                        },
+                        selection: state.videoDyeContainer,
+                        style: .compactPills,
+                        isDisabled: state.isProcessingVideoDye
+                    ) { c in
+                        state.videoDyeContainer = c
+                    }
+
+                    Spacer(minLength: 4)
+
+                    BraunDropdown(
+                        displayValue: state.videoDyeMaxResolution.displayName,
+                        selection: state.videoDyeMaxResolution,
+                        options: videoResOptions,
+                        style: .formField,
+                        isDisabled: state.isProcessingVideoDye,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 210
+                    ) { cap in
+                        state.videoDyeMaxResolution = cap
                     }
                 }
             }
@@ -505,51 +695,77 @@ struct LUTStudioView: View {
                 Text("导出目录")
                     .font(DITFont.medium(12))
                     .foregroundColor(textSecondary)
-                Text(state.isSnapshotPreview ? "~/Desktop/DIT-LUT-Export" : state.photoLUTOutputDir.path)
-                    .font(DITFont.regular(11))
-                    .foregroundColor(textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                Text(
+                    state.isSnapshotPreview
+                        ? (state.dyeMediaMode == .photo ? "~/Desktop/DIT-LUT-Photo" : "~/Desktop/DIT-LUT-Video")
+                        : (state.dyeMediaMode == .photo ? state.photoLUTOutputDir.path : state.videoDyeOutputDir.path)
+                )
+                .font(DITFont.regular(11))
+                .foregroundColor(textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
                 Spacer()
-                NanoButton("更改", variant: .secondary, isEnabled: !state.isProcessingPhotos) {
-                    state.onPickPhotoLUTOutputDir?()
+                NanoButton("更改", variant: .secondary, isEnabled: !currentBusy) {
+                    if state.dyeMediaMode == .photo {
+                        state.onPickPhotoLUTOutputDir?()
+                    } else {
+                        state.onPickVideoDyeOutputDir?()
+                    }
                 }
                 NanoButton("打开", variant: .secondary) {
-                    state.onOpenPhotoLUTOutputDir?()
+                    if state.dyeMediaMode == .photo {
+                        state.onOpenPhotoLUTOutputDir?()
+                    } else {
+                        state.onOpenVideoDyeOutputDir?()
+                    }
                 }
             }
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(slotFill)
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
-        )
+        .padding(11)
+        .recessedSlot(cornerRadius: 11)
     }
 
     private var progressCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let isVideo = (state.dyeMediaMode == .video)
+        let statusText = isVideo ? state.videoDyeStatusText : state.photoLUTStatusText
+        let progress = isVideo ? state.videoDyeProgress : state.photoLUTProgress
+
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(state.photoLUTStatusText)
+                Text(statusText)
                     .font(DITFont.regular(11))
                     .foregroundColor(textSecondary)
                     .lineLimit(1)
                 Spacer()
-                Text(String(format: "%.0f%%", state.photoLUTProgress * 100))
+                Text(String(format: "%.0f%%", progress * 100))
                     .font(DITFont.semibold(11.5))
-                    .foregroundColor(state.isProcessingPhotos ? braunOrange : textPrimary)
+                    .foregroundColor(currentBusy ? braunOrange : textPrimary)
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color(red: 0.88, green: 0.87, blue: 0.845))
                     Capsule()
                         .fill(braunOrange)
-                        .frame(width: max(state.photoLUTProgress > 0 ? 10 : 0, geo.size.width * CGFloat(state.photoLUTProgress)))
+                        .frame(width: max(progress > 0 ? 10 : 0, geo.size.width * CGFloat(progress)))
                 }
             }
             .frame(height: 8)
+
+            if isVideo, let fps = state.videoDyeFPS {
+                HStack {
+                    Text(String(format: "实时速率：%.1f fps", fps))
+                        .font(DITFont.medium(11))
+                        .foregroundColor(textPrimary)
+                    Spacer()
+                    if let eta = state.videoDyeETA {
+                        Text("预计剩余：\(eta)")
+                            .font(DITFont.regular(11))
+                            .foregroundColor(textSecondary)
+                    }
+                }
+            }
         }
-        .padding(11)
+        .padding(10.5)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(windowBg)
@@ -558,16 +774,28 @@ struct LUTStudioView: View {
     }
 
     private var exportActionRow: some View {
-        HStack {
+        let isVideo = (state.dyeMediaMode == .video)
+        return HStack {
             Spacer()
-            if state.isProcessingPhotos {
-                NanoButton("停止套色导出", systemImage: "stop.fill", variant: .secondary, fullWidth: false) {
-                    state.onCancelPhotoLUTBatch?()
+            if currentBusy {
+                NanoButton(isVideo ? "停止视频染色" : "停止照片染色", systemImage: "stop.fill", variant: .secondary, fullWidth: false) {
+                    if isVideo { state.onCancelVideoDyeBatch?() } else { state.onCancelPhotoLUTBatch?() }
                 }
                 .frame(width: 240)
             } else {
-                NanoButton("开始批量套 LUT 导出", systemImage: "wand.and.stars", variant: .primary, isEnabled: state.canStartPhotoLUTBatch, fullWidth: true) {
-                    state.onStartPhotoLUTBatch?()
+                let isRerun = isVideo ? state.isVideoDyeRerun : state.isPhotoDyeRerun
+                let title = isVideo
+                    ? (isRerun ? "重新视频染色导出" : "开始批量视频染色")
+                    : (isRerun ? "重新照片染色导出" : "开始批量照片染色")
+                let canRun = isVideo ? state.canStartVideoDyeBatch : state.canStartPhotoLUTBatch
+                NanoButton(
+                    title,
+                    systemImage: isRerun ? "arrow.clockwise" : "paintpalette",
+                    variant: .primary,
+                    isEnabled: canRun,
+                    fullWidth: true
+                ) {
+                    if isVideo { state.onStartVideoDyeBatch?() } else { state.onStartPhotoLUTBatch?() }
                 }
                 .frame(width: 268)
             }
@@ -575,8 +803,8 @@ struct LUTStudioView: View {
         }
     }
 
-    private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        guard !state.isProcessingPhotos else { return false }
+    private func handleDrop(providers: [NSItemProvider], isVideo: Bool) -> Bool {
+        guard !currentBusy else { return false }
         var urls: [URL] = []
         let group = DispatchGroup()
         for provider in providers {
@@ -595,7 +823,11 @@ struct LUTStudioView: View {
         }
         group.notify(queue: .main) {
             if !urls.isEmpty {
-                state.onDropPhotoLUTURLs?(urls)
+                if isVideo {
+                    state.onDropVideoDyeURLs?(urls)
+                } else {
+                    state.onDropPhotoLUTURLs?(urls)
+                }
             }
         }
         return true

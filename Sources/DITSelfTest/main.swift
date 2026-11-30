@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CryptoKit
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -554,6 +555,126 @@ do {
     // 6g. Verify completed interrupted job no longer appears in listInterruptedJobs
     let remainingInterrupted = JournalStore.listInterruptedJobs(baseSupportDir: supportDir)
     check(remainingInterrupted.isEmpty, "Completed resumed job removed from listInterruptedJobs")
+
+    // 6h. Sony XML CaptureGammaEquation auto-detection & per-vendor ScanResult color profiles
+    let sonyCardDir = tmpBase.appendingPathComponent("SONY_SLOG2_CARD", isDirectory: true)
+    let sonyClipDir = sonyCardDir.appendingPathComponent("PRIVATE/M4ROOT/CLIP", isDirectory: true)
+    let sonyDcimDir = sonyCardDir.appendingPathComponent("DCIM/100MSDCF", isDirectory: true)
+    try fm.createDirectory(at: sonyClipDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: sonyDcimDir, withIntermediateDirectories: true)
+    let sonyClipMP4 = sonyClipDir.appendingPathComponent("C0001.MP4")
+    try fm.copyItem(at: tcSrc, to: sonyClipMP4)
+    let sonyXMLContent = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <NonRealTimeMeta xmlns="urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.20">
+        <CreationDate value="2026-11-29T10:20:00+08:00"/>
+        <AcquisitionRecord>
+            <Group name="CameraUnitMetadataSet">
+                <Item name="CaptureGammaEquation" value="s-log2"/>
+                <Item name="CaptureColorPrimaries" value="s-gamut"/>
+            </Group>
+        </AcquisitionRecord>
+    </NonRealTimeMeta>
+    """
+    let sonyXMLURL = sonyClipDir.appendingPathComponent("C0001M01.XML")
+    try sonyXMLContent.write(to: sonyXMLURL, atomically: true, encoding: .utf8)
+
+    let sonyXMLScan = Scanner.scan(root: sonyCardDir, volumeUUIDOverride: "VOL-SONY-XML", aliasStore: .shared)
+    check(sonyXMLScan.detectedVideoColorSpace == .sonySLog2 && sonyXMLScan.detectedVideoColorReason.contains("S-Log2"), "Scanner auto-detects Sony S-Log2 from M4ROOT/CLIP XML metadata")
+
+    // Test Sony S-Log3.Cine XML & standard Rec.709 XML
+    let xml3URL = tmpBase.appendingPathComponent("test_slog3_cine.xml")
+    try #"<Item name="CaptureGammaEquation" value="s-log3-cine"/>"#.write(to: xml3URL, atomically: true, encoding: .utf8)
+    let xml709URL = tmpBase.appendingPathComponent("test_rec709.xml")
+    try #"<Item name="CaptureGammaEquation" value="rec709"/>"#.write(to: xml709URL, atomically: true, encoding: .utf8)
+    check(ColorSpaceProfile.detectFromSonyXML(url: xml3URL)?.profile == .sonySLog3Cine, "detectFromSonyXML identifies s-log3-cine")
+    check(ColorSpaceProfile.detectFromSonyXML(url: xml709URL)?.profile == .rec709, "detectFromSonyXML identifies rec709")
+
+    // 6i. Video Creative LUT Dyeing (ProRes 422 + H.265 10-bit via TranscodeRunner) + Source Invariance
+    func sha256Hex(_ url: URL) throws -> String {
+        let data = try Data(contentsOf: url)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    let srcVideoHashBefore = try sha256Hex(tcSrc)
+    let videoDyeOutDir = tmpBase.appendingPathComponent("VideoDyeOut", isDirectory: true)
+    let pureLUTGrading = ColorGradingConfig(
+        enableCST: false,
+        lutID: "builtin_kodak_2383",
+        lutIntensity: 0.85
+    )
+    let dyedProResURL = try tcRunner.transcode(
+        sourceURL: tcSrc,
+        options: TranscodeOptions(codecPreset: .prores422, format: .mov, grading: pureLUTGrading, outputDir: videoDyeOutDir)
+    )
+    let dyedH265URL = try tcRunner.transcode(
+        sourceURL: tcSrc,
+        options: TranscodeOptions(codecPreset: .vtH265_10bit, format: .mp4, grading: pureLUTGrading, outputDir: videoDyeOutDir)
+    )
+    let srcVideoHashAfter = try sha256Hex(tcSrc)
+    check(srcVideoHashBefore == srcVideoHashAfter, "Video creative LUT dyeing leaves source file 100% unmodified")
+    check(inspectVideoFourCC(at: dyedProResURL) == "apcn", "Video dyeing ProRes 422 (.mov, apcn) produced cleanly")
+    check(fm.fileExists(atPath: dyedH265URL.path) && ((try? fm.attributesOfItem(atPath: dyedH265URL.path)[.size] as? NSNumber)?.int64Value ?? 0) > 1000, "Video dyeing H.265 10-bit (.mp4) produced cleanly")
+
+    // 6j. Video Preview Keyframe Extraction + Cached Preview Pair Rendering
+    let keyframeCG = PhotoLUTProcessor.extractVideoPreviewFrame(from: tcSrc, maxDimension: 320)
+    check(keyframeCG != nil && (keyframeCG?.width ?? 0) > 0, "extractVideoPreviewFrame extracts valid sRGB keyframe from MP4")
+    if let kf = keyframeCG {
+        let cachedPair = PhotoLUTProcessor.renderPreviewPair(
+            baseCGImage: kf,
+            grading: ColorGradingConfig(enableCST: false, lutID: "builtin_teal_orange", lutIntensity: 0.85)
+        )
+        let bData = cachedPair.before.dataProvider?.data as Data?
+        let aData = cachedPair.after.dataProvider?.data as Data?
+        check(cachedPair.before.width == cachedPair.after.width && bData != aData, "Cached preview pair transforms video keyframe pixels visibly")
+    }
+
+    // 6k. End-to-End Multi-Card Import + Per-Card Independent Auto Rec.709 Restoration
+    let p4CardDir = tmpBase.appendingPathComponent("POCKET4_MULTI_CARD", isDirectory: true)
+    let p4BatchDir = p4CardDir.appendingPathComponent("DCIM/DJI_001", isDirectory: true)
+    try fm.createDirectory(at: p4BatchDir, withIntermediateDirectories: true)
+    let p4ClipURL = p4BatchDir.appendingPathComponent("DJI_20261129120000_0001_D.MP4")
+    try fm.copyItem(at: tcSrc, to: p4ClipURL)
+
+    let p4Scan = Scanner.scan(root: p4CardDir, volumeUUIDOverride: "VOL-P4-MULTI", usbHintModel: "Osmo Pocket 4", aliasStore: .shared)
+    check(p4Scan.detectedVideoColorSpace == .djiDLogM, "Pocket 4 card auto-detected as DJI D-Log M independently")
+
+    let multiDestDir = tmpBase.appendingPathComponent("MultiCardArchiveDest", isDirectory: true)
+    try fm.createDirectory(at: multiDestDir, withIntermediateDirectories: true)
+    let multiJournalSupport = tmpBase.appendingPathComponent("MultiJournalSupport", isDirectory: true)
+    let multiLogs = tmpBase.appendingPathComponent("MultiLogs", isDirectory: true)
+
+    let sonyHashBefore = try sha256Hex(sonyClipMP4)
+    let p4HashBefore = try sha256Hex(p4ClipURL)
+
+    var multiReserved = Set<String>()
+    let multiRunner = JobRunner()
+    let sonyOutcome = multiRunner.run(scan: sonyXMLScan, note: "多卡实测", destRoot: multiDestDir, reservedFolderNames: &multiReserved, supportDir: multiJournalSupport, logsDir: multiLogs, skipPreflightCheck: true)
+    let p4Outcome = multiRunner.run(scan: p4Scan, note: "多卡实测", destRoot: multiDestDir, reservedFolderNames: &multiReserved, supportDir: multiJournalSupport, logsDir: multiLogs, skipPreflightCheck: true)
+    check(sonyOutcome.status == .done && p4Outcome.status == .done, "Multi-card archive import completes for both Sony S-Log2 & Pocket 4 cards")
+
+    // Apply per-card Rec.709 restoration just like AppDelegate does
+    for (scan, outcome) in [(sonyXMLScan, sonyOutcome), (p4Scan, p4Outcome)] {
+        let grading = ColorGradingConfig(
+            enableCST: scan.detectedVideoColorSpace != .rec709,
+            inputSpace: scan.detectedVideoColorSpace,
+            advancedOutputEnabled: false,
+            outputSpace: .rec709
+        )
+        for folder in outcome.committedFolders where !folder.lastPathComponent.contains("-\(DITConfig.tokenLivePhoto)-") {
+            let items = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            let outSubdir = folder.appendingPathComponent("transcoded", isDirectory: true)
+            for item in items where item.pathExtension.uppercased() == "MP4" {
+                let restoredURL = try tcRunner.transcode(
+                    sourceURL: item,
+                    options: TranscodeOptions(codecPreset: .prores422, format: .mov, grading: grading, outputDir: outSubdir)
+                )
+                check(inspectVideoFourCC(at: restoredURL) == "apcn", "Auto Rec.709 restoration produced ProRes 422 for \(scan.effectivePrefix) using \(scan.detectedVideoColorSpace.shortBadge)")
+            }
+        }
+    }
+    let sonyHashAfter = try sha256Hex(sonyClipMP4)
+    let p4HashAfter = try sha256Hex(p4ClipURL)
+    check(sonyHashAfter == sonyHashBefore && p4HashAfter == p4HashBefore, "Both source cards remain 100% read-only unmodified after archive + Rec.709 restoration")
 } catch {
     check(false, "End-to-end test threw unexpected error: \(error)")
 }
