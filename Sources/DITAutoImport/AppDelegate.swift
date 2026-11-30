@@ -10,10 +10,11 @@ private struct QueuedJob {
     let note: String
     let destRoot: URL
     let resumingJournal: JobJournal?
-    let videoExportMode: VideoImportExportMode
+    let autoRestore709: Bool
     let restoreCodec: TranscodeCodecPreset
     /// `nil` = auto-detect per card (`scan.detectedVideoColorSpace`), non-nil = manual Log override
     let videoColorOverride: ColorSpaceProfile?
+    let skipLiveClips: Bool
 
     static func resumeOnly(scan: ScanResult, note: String, destRoot: URL, journal: JobJournal) -> QueuedJob {
         QueuedJob(
@@ -21,9 +22,10 @@ private struct QueuedJob {
             note: note,
             destRoot: destRoot,
             resumingJournal: journal,
-            videoExportMode: .originalOnly,
+            autoRestore709: false,
             restoreCodec: .prores422,
-            videoColorOverride: nil
+            videoColorOverride: nil,
+            skipLiveClips: true
         )
     }
 }
@@ -67,7 +69,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         FontManager.registerBundledFonts()
-        LUTLibrary.shared.prewarmBuiltInCubesAsync()
         NSApp.setActivationPolicy(.regular)
         Notifier.requestPermissionIfPossible()
 
@@ -95,16 +96,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         state.resumableJobs = JournalStore.listInterruptedJobs()
         state.availableLUTs = LUTLibrary.shared.allLUTs()
 
-        // Tab 1 callbacks (Import + Modal Video 709 Export Decision)
-        state.onStartImport = { [weak self] scans, note, destURL, mode, codec, colorOverride in
-            self?.startBatchImport(
-                scans: scans,
-                note: note,
-                destURL: destURL,
-                videoExportMode: mode,
-                codec: codec,
-                colorOverride: colorOverride
-            )
+        // Tab 1 callbacks (Import + Auto Rec.709 Video Restoration)
+        state.onStartImport = { [weak self] scans, note, destURL in
+            self?.startBatchImport(scans: scans, note: note, destURL: destURL)
         }
         state.onCancelImportRestore = { [weak self] in
             self?.cancelImportVideoRestore()
@@ -267,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
 
         let hosting = NSHostingController(rootView: MainWindowView(state: state))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1140, height: 720),
+            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 690),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -277,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         window.isMovableByWindowBackground = true
         window.appearance = NSAppearance(named: .aqua)
         window.backgroundColor = NSColor(red: 0.957, green: 0.953, blue: 0.937, alpha: 1.0)
-        window.minSize = NSSize(width: 1140, height: 720)
+        window.minSize = NSSize(width: 980, height: 640)
         window.contentViewController = hosting
         window.delegate = self
         window.isReleasedWhenClosed = false
@@ -1139,21 +1133,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         appState.videoDyeStatusText = "正在停止视频染色…"
     }
 
-    // MARK: - DIT Import Queue (Tab 1: Original / -709- Only / Both)
+    // MARK: - DIT Import Queue (Tab 1: Archive + Per-Card Auto Rec.709 Video Restoration)
 
     @MainActor
-    private func startBatchImport(
-        scans: [ScanResult],
-        note: String,
-        destURL: URL,
-        videoExportMode: VideoImportExportMode,
-        codec: TranscodeCodecPreset,
-        colorOverride: ColorSpaceProfile?
-    ) {
+    private func startBatchImport(scans: [ScanResult], note: String, destURL: URL) {
         guard !scans.isEmpty else { return }
         DestinationBookmarkStore.saveSelection(destURL)
         let names = scans.map(\.volumeName).joined(separator: " + ")
         Notifier.send(title: "开始导入", body: "\(names) · 备注：\(note)")
+
+        let autoRestore709 = appState.autoTranscodeOnImport
+        let restoreCodec = appState.importTranscodeCodec
+        let colorOverride = appState.importVideoColorOverride
+        let skipLive = appState.skipLiveClipsWhenTranscodingImport
 
         for scan in scans {
             enqueueJob(QueuedJob(
@@ -1161,9 +1153,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
                 note: note,
                 destRoot: destURL,
                 resumingJournal: nil,
-                videoExportMode: videoExportMode,
-                restoreCodec: codec,
-                videoColorOverride: colorOverride
+                autoRestore709: autoRestore709,
+                restoreCodec: restoreCodec,
+                videoColorOverride: colorOverride,
+                skipLiveClips: skipLive
             ))
         }
     }
@@ -1226,21 +1219,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         }
 
         let runner = JobRunner()
-        let wants709Export = (job.resumingJournal == nil) &&
-            (job.videoExportMode == .rec709Only || job.videoExportMode == .both) &&
-            job.scan.nonLiveVideoFilesCount > 0
-        let excludeNonLiveVideos = (job.resumingJournal == nil) && (job.videoExportMode == .rec709Only)
-
+        let holdDoneStageForRestore = job.autoRestore709 && job.scan.videoFilesCount > 0
         let outcome = runner.run(
             scan: job.scan,
             note: job.note,
             destRoot: job.destRoot,
             reservedFolderNames: &reservedNamesInSession,
-            resumingJournal: job.resumingJournal,
-            excludeNonLiveVideos: excludeNonLiveVideos
+            resumingJournal: job.resumingJournal
         ) { [weak self] prog in
             DispatchQueue.main.async {
-                let effectiveStage: JobStatus = (prog.stage == .done && wants709Export) ? .committing : prog.stage
+                let effectiveStage: JobStatus = (prog.stage == .done && holdDoneStageForRestore) ? .committing : prog.stage
                 let stageStr: String
                 switch prog.stage {
                 case .copying:
@@ -1251,8 +1239,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
                     stageStr = "生成实况照片：\(prog.liveCompleted)/\(prog.liveTotal)"
                 case .committing:
                     stageStr = "原子提交目录…"
-                case .done where wants709Export:
-                    stageStr = "正在导出 -709- 标准色彩目录…"
+                case .done where holdDoneStageForRestore:
+                    stageStr = "原片归档校验完成，准备自动还原 Rec.709…"
                 default:
                     stageStr = prog.message
                 }
@@ -1274,64 +1262,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         var transcodeCancelled = false
         let resolvedInputProfile = job.videoColorOverride ?? job.scan.detectedVideoColorSpace
 
-        if outcome.status == .done && wants709Export {
-            let tcRunner = TranscodeRunner()
-            importRestoreLock.lock()
-            activeImportTranscodeRunner = tcRunner
-            importRestoreCancelled = false
-            importRestoreLock.unlock()
+        if outcome.status == .done && job.autoRestore709 {
+            let videos = collectCommittedVideos(
+                in: outcome.committedFolders,
+                skipLiveFolders: job.skipLiveClips && job.scan.nonLiveVideoFilesCount > 0
+            )
+            if !videos.isEmpty {
+                let tcRunner = TranscodeRunner()
+                importRestoreLock.lock()
+                activeImportTranscodeRunner = tcRunner
+                importRestoreCancelled = false
+                importRestoreLock.unlock()
 
-            DispatchQueue.main.async {
-                Task { @MainActor in
-                    self.appState?.isRestoringVideosOnImport = true
-                    self.appState?.importRestoreProgress = 0
-                }
-            }
+                let grading: ColorGradingConfig = (resolvedInputProfile == .rec709)
+                    ? ColorGradingConfig(enableCST: false)
+                    : ColorGradingConfig(
+                        enableCST: true,
+                        inputSpace: resolvedInputProfile,
+                        advancedOutputEnabled: false,
+                        outputSpace: .rec709,
+                        lutID: nil
+                    )
 
-            let exportOutcome = Rec709ImportExporter.export(
-                scan: job.scan,
-                note: job.note,
-                destRoot: job.destRoot,
-                codec: job.restoreCodec,
-                inputColorOverride: job.videoColorOverride,
-                reservedFolderNames: &reservedNamesInSession,
-                runner: tcRunner,
-                isCancelledCheck: { [weak self] in
-                    guard let self = self else { return true }
-                    self.importRestoreLock.lock()
-                    let c = self.importRestoreCancelled
-                    self.importRestoreLock.unlock()
-                    return c
-                },
-                progress: { [weak self] fraction, msg in
-                    DispatchQueue.main.async {
-                        self?.activeProgressDetail = msg
-                        Task { @MainActor in
-                            self?.appState?.importRestoreProgress = fraction
-                            self?.appState?.statusMessage = msg
-                        }
+                let totalTC = videos.count
+                DispatchQueue.main.async {
+                    Task { @MainActor in
+                        self.appState?.isRestoringVideosOnImport = true
+                        self.appState?.importRestoreProgress = 0
                     }
                 }
-            )
 
-            transcodeDoneCount = exportOutcome.doneCount
-            transcodeFailCount = exportOutcome.failCount
-            transcodeCancelled = exportOutcome.cancelled
+                for (i, item) in videos.enumerated() {
+                    importRestoreLock.lock()
+                    let isCancelledNow = importRestoreCancelled
+                    importRestoreLock.unlock()
+                    if isCancelledNow {
+                        transcodeCancelled = true
+                        break
+                    }
 
-            RunLog.appendExtraFoldersToLogAndRollback(
-                logURL: outcome.logURL,
-                rollbackURL: outcome.rollbackURL,
-                extraFolders: exportOutcome.committedFolders
-            )
+                    let csLabel = (resolvedInputProfile == .rec709) ? "Rec.709 直转" : "\(resolvedInputProfile.shortBadge)→709"
+                    let msg = "自动还原 Rec.709 [\(i + 1)/\(totalTC)] \(item.fileURL.lastPathComponent) (\(csLabel))"
+                    DispatchQueue.main.async {
+                        self.activeProgressDetail = msg
+                        Task { @MainActor in
+                            self.appState?.statusMessage = msg
+                        }
+                    }
 
-            importRestoreLock.lock()
-            activeImportTranscodeRunner = nil
-            importRestoreLock.unlock()
+                    let tcOpts = TranscodeOptions(
+                        codecPreset: job.restoreCodec,
+                        format: job.restoreCodec.defaultContainer,
+                        grading: grading,
+                        outputDir: item.outputDir
+                    )
+                    do {
+                        _ = try tcRunner.transcode(sourceURL: item.fileURL, options: tcOpts) { prog in
+                            let overall = (Double(i) + prog.fraction) / Double(totalTC)
+                            Task { @MainActor in
+                                self.appState?.importRestoreProgress = overall
+                            }
+                        }
+                        transcodeDoneCount += 1
+                    } catch TranscodeError.cancelled {
+                        transcodeCancelled = true
+                        break
+                    } catch {
+                        transcodeFailCount += 1
+                    }
+                }
 
-            DispatchQueue.main.async {
-                Task { @MainActor in
-                    self.appState?.isRestoringVideosOnImport = false
-                    self.appState?.importRestoreProgress = 1.0
+                importRestoreLock.lock()
+                activeImportTranscodeRunner = nil
+                importRestoreLock.unlock()
+
+                DispatchQueue.main.async {
+                    Task { @MainActor in
+                        self.appState?.isRestoringVideosOnImport = false
+                        self.appState?.importRestoreProgress = 1.0
+                    }
                 }
             }
         }
@@ -1339,16 +1348,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         var resultText: String
         switch outcome.status {
         case .done:
-            if outcome.totalCopiedFiles == 0 && transcodeDoneCount > 0 {
-                resultText = "直出 -709-（\(transcodeDoneCount)个）"
-            } else if outcome.liveGeneratedCount > 0 {
+            if outcome.liveGeneratedCount > 0 {
                 resultText = "完成（\(outcome.totalCopiedFiles)文件, 实况\(outcome.liveGeneratedCount)条）"
             } else {
                 resultText = "完成（\(outcome.totalCopiedFiles)文件）"
             }
-            if (outcome.totalCopiedFiles > 0 || transcodeFailCount > 0 || transcodeCancelled) && (transcodeDoneCount > 0 || transcodeFailCount > 0 || transcodeCancelled) {
+            if transcodeDoneCount > 0 || transcodeFailCount > 0 || transcodeCancelled {
                 let tag = resolvedInputProfile == .rec709 ? job.restoreCodec.shortBadge : "\(resolvedInputProfile.shortBadge)→709"
-                resultText += " + 709目录\(transcodeDoneCount)个(\(tag))"
+                resultText += " + 还原\(transcodeDoneCount)个(\(tag))"
                 if transcodeFailCount > 0 {
                     resultText += ", \(transcodeFailCount)失败"
                 }
@@ -1357,7 +1364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
                 }
             }
             Notifier.send(
-                title: transcodeDoneCount > 0 ? "导卡与 -709- 导出完成" : "导入完成",
+                title: transcodeDoneCount > 0 ? "导卡与 709 还原完成" : "导入完成",
                 body: "\(job.scan.volumeName) · \(resultText)"
             )
         case .interrupted:
@@ -1403,5 +1410,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
                     : (outcome.errorMessage ?? resultText)
             }
         }
+    }
+
+    private func collectCommittedVideos(in committedFolders: [URL], skipLiveFolders: Bool) -> [(fileURL: URL, outputDir: URL)] {
+        let fm = FileManager.default
+        let targetExts: Set<String> = ["MP4", "MOV", "MXF", "MTS", "M4V"]
+        var list: [(URL, URL)] = []
+
+        for folder in committedFolders {
+            if skipLiveFolders && folder.lastPathComponent.contains("-\(DITConfig.tokenLivePhoto)-") {
+                continue
+            }
+            guard let items = try? fm.contentsOfDirectory(
+                at: folder,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            let outDir = folder.appendingPathComponent("transcoded", isDirectory: true)
+            for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let vals = try? url.resourceValues(forKeys: [.isRegularFileKey])
+                guard vals?.isRegularFile == true else { continue }
+                let ext = url.pathExtension.uppercased()
+                if targetExts.contains(ext) {
+                    list.append((url, outDir))
+                }
+            }
+        }
+        return list
     }
 }
