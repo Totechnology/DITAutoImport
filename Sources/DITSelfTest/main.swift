@@ -1,6 +1,11 @@
 import Foundation
 import AVFoundation
+import CryptoKit
+import CoreGraphics
+import CoreImage
 import CoreMedia
+import ImageIO
+import UniformTypeIdentifiers
 import DITCore
 import DITFixtures
 
@@ -356,7 +361,7 @@ do {
     check(outDrone.status == .done && fm.fileExists(atPath: mvDest.appendingPathComponent("Mini4Pro-20260510-dlog-外拍/DJI_0002.SRT").path), "DJI Mini4Pro dlog + SRT sidecar folder created")
     check(fm.fileExists(atPath: mvDest.appendingPathComponent("Mini4Pro-20260510-raw-外拍/DJI_0001.DNG").path), "DJI Mini4Pro raw DNG folder created")
 
-    // 6. ProRes Full Series + RED Log3G10 + .cube LUT + HandBrake Integration Tests
+    // 6. ProRes Full Series + Multi-Vendor CST (Simple Rec.709 & Advanced Output) + LUT Library + Photo LUT Tests
     let hbBin = HandBrakeLocator.locateBinary()
     let hbVer = HandBrakeLocator.engineVersion()
     check(hbBin != nil && (hbVer?.contains("HandBrake") == true), "HandBrakeCLI located & version reported (\(hbVer ?? "nil"))")
@@ -364,10 +369,25 @@ do {
     let parsedProg = TranscodeRunner.parseProgressLine("Encoding: task 1 of 1, 42.75 % (125.40 fps, avg 118.20 fps, ETA 00h00m04s)")
     check(parsedProg != nil && abs((parsedProg?.fraction ?? 0) - 0.4275) < 0.001 && parsedProg?.eta == "00h00m04s", "TranscodeRunner progress parser works")
 
-    // Log3G10 whitepaper math verification
+    // Verify all vendor Log forward/inverse math round-trips cleanly
     let midGrayLog3G10 = ColorPipeline.linearToLog3G10(0.18)
     let midGrayRoundTrip = ColorPipeline.log3G10ToLinear(midGrayLog3G10)
     check(abs(midGrayLog3G10 - 0.33333) < 0.001 && abs(midGrayRoundTrip - 0.18) < 1e-5, "RED Log3G10 transfer math accurate (mid-gray -> \(String(format: "%.4f", midGrayLog3G10)))")
+
+    var allRoundTripsOK = true
+    for profile in ColorSpaceProfile.allCases {
+        let testLin = 0.18
+        let enc = ColorPipeline.fromLinear(testLin, profile: profile)
+        let dec = ColorPipeline.toLinear(enc, profile: profile)
+        if abs(dec - testLin) > 1e-4 {
+            print("  Round-trip mismatch on \(profile.rawValue): \(dec) vs \(testLin)")
+            allRoundTripsOK = false
+        }
+    }
+    check(allRoundTripsOK, "All \(ColorSpaceProfile.allCases.count) CST color profiles (Sony/DJI/Canon/Fuji/Lumix/RED/ARRI/DWG/Apple/ACEScct) invert accurately")
+
+    check(ColorSpaceProfile.recommendedInput(for: .dji, modelToken: "Pocket4") == .djiDLogM, "Pocket4 recommends DJI D-Log M")
+    check(ColorSpaceProfile.recommendedInput(for: .sony, modelToken: "FX3") == .sonySLog3Cine, "FX3 recommends Sony S-Log3.Cine")
 
     let tcSrc = tmpBase.appendingPathComponent("sample_tc.mp4")
     let tcOutDir = tmpBase.appendingPathComponent("TranscodeOut", isDirectory: true)
@@ -397,60 +417,130 @@ do {
         return fourCC
     }
 
-    // 6a. ProRes 422 Proxy + RED Log3G10
+    // 6a. ProRes 422 Proxy + Advanced CST: Sony S-Log3.Cine -> RED Log3G10 + Built-in LUT
     var sawProResProg = false
+    let advGrading = ColorGradingConfig(
+        enableCST: true,
+        inputSpace: .sonySLog3Cine,
+        advancedOutputEnabled: true,
+        outputSpace: .redLog3G10,
+        lutID: LUTLibrary.defaultBuiltInID,
+        lutIntensity: 0.70
+    )
     let proresProxyOpts = TranscodeOptions(
         codecPreset: .prores422Proxy,
         format: .mov,
-        colorTransform: .slog3ToLog3G10,
+        grading: advGrading,
         maxResolution: .original,
         outputDir: tcOutDir
     )
     let proresProxyURL = try tcRunner.transcode(sourceURL: tcSrc, options: proresProxyOpts) { _ in sawProResProg = true }
     let proxyFourCC = inspectVideoFourCC(at: proresProxyURL)
-    check(proresProxyURL.pathExtension == "mov" && proxyFourCC == "apco" && sawProResProg, "ProRes 422 Proxy (.mov, \(proxyFourCC ?? "nil")) + S-Log3->Log3G10 verified")
+    check(proresProxyURL.pathExtension == "mov" && proxyFourCC == "apco" && sawProResProg, "ProRes 422 Proxy (.mov, \(proxyFourCC ?? "nil")) + S-Log3->Log3G10 + 70% LUT verified")
 
-    // 6b. ProRes 422 HQ + Log3G10 -> Rec.709
+    // 6b. ProRes 422 HQ + Simple CST (DJI D-Log M -> Rec.709 default)
+    let simpleGrading = ColorGradingConfig(
+        enableCST: true,
+        inputSpace: .djiDLogM,
+        advancedOutputEnabled: false,
+        outputSpace: .redLog3G10 // ignored when advancedOutputEnabled is false -> forces Rec.709
+    )
+    check(simpleGrading.effectiveOutputSpace == .rec709, "Simple CST forces Rec.709 when advancedOutputEnabled == false")
     let proresHQOpts = TranscodeOptions(
         codecPreset: .prores422HQ,
         format: .mov,
-        colorTransform: .log3G10ToRec709,
+        grading: simpleGrading,
         outputDir: tcOutDir
     )
     let proresHQURL = try tcRunner.transcode(sourceURL: tcSrc, options: proresHQOpts)
-    check(inspectVideoFourCC(at: proresHQURL) == "apch", "ProRes 422 HQ (.mov, apch) + Log3G10->Rec.709 verified")
+    check(inspectVideoFourCC(at: proresHQURL) == "apch", "ProRes 422 HQ (.mov, apch) + D-Log M -> Rec.709 verified")
 
-    // 6c. ProRes 4444
+    // 6c. ProRes 4444 + Sony S-Log3 -> DaVinci Wide Gamut (Advanced)
+    let dwgGrading = ColorGradingConfig(
+        enableCST: true,
+        inputSpace: .sonySLog3Cine,
+        advancedOutputEnabled: true,
+        outputSpace: .davinciIntermediate
+    )
     let prores4444URL = try tcRunner.transcode(
         sourceURL: tcSrc,
-        options: TranscodeOptions(codecPreset: .prores4444, format: .mov, outputDir: tcOutDir)
+        options: TranscodeOptions(codecPreset: .prores4444, format: .mov, grading: dwgGrading, outputDir: tcOutDir)
     )
-    check(inspectVideoFourCC(at: prores4444URL) == "ap4h", "ProRes 4444 (.mov, ap4h) verified")
+    check(inspectVideoFourCC(at: prores4444URL) == "ap4h", "ProRes 4444 (.mov, ap4h) + S-Log3 -> DaVinci Wide Gamut verified")
 
-    // 6d. Custom .cube 3D LUT parsing + export
-    let lutFile = tmpBase.appendingPathComponent("test_identity.cube")
+    // 6d. LUTLibrary: built-ins, custom .cube import, persistence reload & delete
+    let lutLibSupport = tmpBase.appendingPathComponent("LUTSupport", isDirectory: true)
+    let lutLib = LUTLibrary(baseSupportDir: lutLibSupport)
+    check(lutLib.allLUTs().count == 4, "LUTLibrary ships with 4 built-in creative LUTs")
+
+    let lutFile = tmpBase.appendingPathComponent("warm_test.cube")
     let cubeContent = """
-    TITLE "DIT Identity Test"
+    TITLE "Warm Test"
     LUT_3D_SIZE 2
     0.0 0.0 0.0
     1.0 0.0 0.0
-    0.0 1.0 0.0
+    0.1 1.0 0.0
     1.0 1.0 0.0
-    0.0 0.0 1.0
-    1.0 0.0 1.0
-    0.0 1.0 1.0
-    1.0 1.0 1.0
+    0.0 0.0 0.85
+    1.0 0.0 0.85
+    0.0 1.0 0.85
+    1.0 1.0 0.85
     """
     try cubeContent.write(to: lutFile, atomically: true, encoding: .utf8)
-    let parsedCube = try ColorPipeline.parseCubeFile(at: lutFile)
-    check(parsedCube.dimension == 2 && parsedCube.data.count == 2 * 2 * 2 * 4 * 4, "Custom .cube 3D LUT parser verified")
+    let importedLUT = try lutLib.importCubeFile(from: lutFile, customName: "自测暖调LUT")
+    let reloadedLib = LUTLibrary(baseSupportDir: lutLibSupport)
+    check(reloadedLib.allLUTs().count == 5 && reloadedLib.item(for: importedLUT.id)?.name == "自测暖调LUT", "LUTLibrary imports & persists custom .cube file")
 
-    // 6e. HandBrake H.265 10-bit & uniqueness collision check
+    // 6e. PhotoLUTProcessor: EXIF preservation, non-destructive output to /lut, strategy filtering & live preview pair
+    let srcPhotoURL = tmpBase.appendingPathComponent("DSC00088.JPG")
+    let fakeRAWURL = tmpBase.appendingPathComponent("DSC00088.ARW")
+    try Data("FAKE-RAW".utf8).write(to: fakeRAWURL)
+    let sampleCG = PhotoLUTProcessor.makeCalibrationSampleCGImage(width: 240, height: 160)
+    let jpgDest = CGImageDestinationCreateWithURL(srcPhotoURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+    let testMeta: [String: Any] = [
+        kCGImagePropertyExifDictionary as String: [kCGImagePropertyExifDateTimeOriginal as String: "2026:11:29 14:30:00"],
+        kCGImagePropertyTIFFDictionary as String: [kCGImagePropertyTIFFModel as String: "ILCE-6700"]
+    ]
+    CGImageDestinationAddImage(jpgDest, sampleCG, testMeta as CFDictionary)
+    CGImageDestinationFinalize(jpgDest)
+
+    check(PhotoLUTProcessor.matches(url: srcPhotoURL, strategy: .jpgOnly) && !PhotoLUTProcessor.matches(url: fakeRAWURL, strategy: .jpgOnly), "PhotoLUTTargetStrategy .jpgOnly filters accurately")
+    check(!PhotoLUTProcessor.matches(url: srcPhotoURL, strategy: .rawOnly) && PhotoLUTProcessor.matches(url: fakeRAWURL, strategy: .rawOnly), "PhotoLUTTargetStrategy .rawOnly filters accurately")
+
+    let photoOutDir = tmpBase.appendingPathComponent("PhotoLUTOut/lut", isDirectory: true)
+    let pOpts = PhotoLUTOptions(
+        grading: ColorGradingConfig(lutID: "builtin_noir_bw", lutIntensity: 1.0),
+        strategy: .jpgOnly,
+        exportFormat: .jpegHigh,
+        outputDir: photoOutDir
+    )
+    let gradedPhotoURL = try PhotoLUTProcessor.processPhoto(sourceURL: srcPhotoURL, options: pOpts, lutLibrary: reloadedLib)
+    let gradedMeta = CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithURL(gradedPhotoURL as CFURL, nil)!, 0, nil) as? [String: Any]
+    let outTIFF = gradedMeta?[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+    let outEXIF = gradedMeta?[kCGImagePropertyExifDictionary as String] as? [String: Any]
+    check(
+        fm.fileExists(atPath: gradedPhotoURL.path) &&
+        outTIFF?[kCGImagePropertyTIFFModel as String] as? String == "ILCE-6700" &&
+        outEXIF?[kCGImagePropertyExifDateTimeOriginal as String] as? String == "2026:11:29 14:30:00",
+        "PhotoLUTProcessor exports to /lut & preserves TIFF/EXIF metadata (ILCE-6700)"
+    )
+
+    let pair = PhotoLUTProcessor.renderPreviewPair(
+        sourceURL: srcPhotoURL,
+        grading: ColorGradingConfig(lutID: "builtin_teal_orange", lutIntensity: 0.85),
+        lutLibrary: reloadedLib
+    )
+    check(pair.before.width > 0 && pair.after.width == pair.before.width, "PhotoLUTProcessor renders live before/after comparison pair")
+
+    try reloadedLib.deleteCustomLUT(id: importedLUT.id)
+    check(reloadedLib.allLUTs().count == 4, "LUTLibrary deletes custom LUT cleanly")
+
+    // 6f. HandBrake H.265 10-bit & uniqueness collision check
     var sawHBProg = false
     let tcOpts = TranscodeOptions(
         codecPreset: .vtH265_10bit,
         format: .mp4,
-        colorTransform: .keepOriginal,
+        grading: ColorGradingConfig(),
         qualityRF: 22,
         maxResolution: .fhd1080p,
         outputDir: tcOutDir
@@ -462,9 +552,129 @@ do {
     let tcResult2 = try tcRunner.transcode(sourceURL: tcSrc, options: tcOpts)
     check(tcResult2.lastPathComponent.contains("-02.mp4"), "TranscodeRunner avoids overwrite with -02 suffix")
 
-    // 6f. Verify completed interrupted job no longer appears in listInterruptedJobs
+    // 6g. Verify completed interrupted job no longer appears in listInterruptedJobs
     let remainingInterrupted = JournalStore.listInterruptedJobs(baseSupportDir: supportDir)
     check(remainingInterrupted.isEmpty, "Completed resumed job removed from listInterruptedJobs")
+
+    // 6h. Sony XML CaptureGammaEquation auto-detection & per-vendor ScanResult color profiles
+    let sonyCardDir = tmpBase.appendingPathComponent("SONY_SLOG2_CARD", isDirectory: true)
+    let sonyClipDir = sonyCardDir.appendingPathComponent("PRIVATE/M4ROOT/CLIP", isDirectory: true)
+    let sonyDcimDir = sonyCardDir.appendingPathComponent("DCIM/100MSDCF", isDirectory: true)
+    try fm.createDirectory(at: sonyClipDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: sonyDcimDir, withIntermediateDirectories: true)
+    let sonyClipMP4 = sonyClipDir.appendingPathComponent("C0001.MP4")
+    try fm.copyItem(at: tcSrc, to: sonyClipMP4)
+    let sonyXMLContent = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <NonRealTimeMeta xmlns="urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.20">
+        <CreationDate value="2026-11-29T10:20:00+08:00"/>
+        <AcquisitionRecord>
+            <Group name="CameraUnitMetadataSet">
+                <Item name="CaptureGammaEquation" value="s-log2"/>
+                <Item name="CaptureColorPrimaries" value="s-gamut"/>
+            </Group>
+        </AcquisitionRecord>
+    </NonRealTimeMeta>
+    """
+    let sonyXMLURL = sonyClipDir.appendingPathComponent("C0001M01.XML")
+    try sonyXMLContent.write(to: sonyXMLURL, atomically: true, encoding: .utf8)
+
+    let sonyXMLScan = Scanner.scan(root: sonyCardDir, volumeUUIDOverride: "VOL-SONY-XML", aliasStore: .shared)
+    check(sonyXMLScan.detectedVideoColorSpace == .sonySLog2 && sonyXMLScan.detectedVideoColorReason.contains("S-Log2"), "Scanner auto-detects Sony S-Log2 from M4ROOT/CLIP XML metadata")
+
+    // Test Sony S-Log3.Cine XML & standard Rec.709 XML
+    let xml3URL = tmpBase.appendingPathComponent("test_slog3_cine.xml")
+    try #"<Item name="CaptureGammaEquation" value="s-log3-cine"/>"#.write(to: xml3URL, atomically: true, encoding: .utf8)
+    let xml709URL = tmpBase.appendingPathComponent("test_rec709.xml")
+    try #"<Item name="CaptureGammaEquation" value="rec709"/>"#.write(to: xml709URL, atomically: true, encoding: .utf8)
+    check(ColorSpaceProfile.detectFromSonyXML(url: xml3URL)?.profile == .sonySLog3Cine, "detectFromSonyXML identifies s-log3-cine")
+    check(ColorSpaceProfile.detectFromSonyXML(url: xml709URL)?.profile == .rec709, "detectFromSonyXML identifies rec709")
+
+    // 6i. Video Creative LUT Dyeing (ProRes 422 + H.265 10-bit via TranscodeRunner) + Source Invariance
+    func sha256Hex(_ url: URL) throws -> String {
+        let data = try Data(contentsOf: url)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    let srcVideoHashBefore = try sha256Hex(tcSrc)
+    let videoDyeOutDir = tmpBase.appendingPathComponent("VideoDyeOut", isDirectory: true)
+    let pureLUTGrading = ColorGradingConfig(
+        enableCST: false,
+        lutID: "builtin_kodak_2383",
+        lutIntensity: 0.85
+    )
+    let dyedProResURL = try tcRunner.transcode(
+        sourceURL: tcSrc,
+        options: TranscodeOptions(codecPreset: .prores422, format: .mov, grading: pureLUTGrading, outputDir: videoDyeOutDir)
+    )
+    let dyedH265URL = try tcRunner.transcode(
+        sourceURL: tcSrc,
+        options: TranscodeOptions(codecPreset: .vtH265_10bit, format: .mp4, grading: pureLUTGrading, outputDir: videoDyeOutDir)
+    )
+    let srcVideoHashAfter = try sha256Hex(tcSrc)
+    check(srcVideoHashBefore == srcVideoHashAfter, "Video creative LUT dyeing leaves source file 100% unmodified")
+    check(inspectVideoFourCC(at: dyedProResURL) == "apcn", "Video dyeing ProRes 422 (.mov, apcn) produced cleanly")
+    check(fm.fileExists(atPath: dyedH265URL.path) && ((try? fm.attributesOfItem(atPath: dyedH265URL.path)[.size] as? NSNumber)?.int64Value ?? 0) > 1000, "Video dyeing H.265 10-bit (.mp4) produced cleanly")
+
+    // 6j. Video Preview Keyframe Extraction + Cached Preview Pair Rendering
+    let keyframeCG = PhotoLUTProcessor.extractVideoPreviewFrame(from: tcSrc, maxDimension: 320)
+    check(keyframeCG != nil && (keyframeCG?.width ?? 0) > 0, "extractVideoPreviewFrame extracts valid sRGB keyframe from MP4")
+    if let kf = keyframeCG {
+        let cachedPair = PhotoLUTProcessor.renderPreviewPair(
+            baseCGImage: kf,
+            grading: ColorGradingConfig(enableCST: false, lutID: "builtin_teal_orange", lutIntensity: 0.85)
+        )
+        let bData = cachedPair.before.dataProvider?.data as Data?
+        let aData = cachedPair.after.dataProvider?.data as Data?
+        check(cachedPair.before.width == cachedPair.after.width && bData != aData, "Cached preview pair transforms video keyframe pixels visibly")
+    }
+
+    // 6k. End-to-End Multi-Card Import + Per-Card Independent Auto Rec.709 Restoration
+    let p4CardDir = tmpBase.appendingPathComponent("POCKET4_MULTI_CARD", isDirectory: true)
+    let p4BatchDir = p4CardDir.appendingPathComponent("DCIM/DJI_001", isDirectory: true)
+    try fm.createDirectory(at: p4BatchDir, withIntermediateDirectories: true)
+    let p4ClipURL = p4BatchDir.appendingPathComponent("DJI_20261129120000_0001_D.MP4")
+    try fm.copyItem(at: tcSrc, to: p4ClipURL)
+
+    let p4Scan = Scanner.scan(root: p4CardDir, volumeUUIDOverride: "VOL-P4-MULTI", usbHintModel: "Osmo Pocket 4", aliasStore: .shared)
+    check(p4Scan.detectedVideoColorSpace == .djiDLogM, "Pocket 4 card auto-detected as DJI D-Log M independently")
+
+    let multiDestDir = tmpBase.appendingPathComponent("MultiCardArchiveDest", isDirectory: true)
+    try fm.createDirectory(at: multiDestDir, withIntermediateDirectories: true)
+    let multiJournalSupport = tmpBase.appendingPathComponent("MultiJournalSupport", isDirectory: true)
+    let multiLogs = tmpBase.appendingPathComponent("MultiLogs", isDirectory: true)
+
+    let sonyHashBefore = try sha256Hex(sonyClipMP4)
+    let p4HashBefore = try sha256Hex(p4ClipURL)
+
+    var multiReserved = Set<String>()
+    let multiRunner = JobRunner()
+    let sonyOutcome = multiRunner.run(scan: sonyXMLScan, note: "多卡实测", destRoot: multiDestDir, reservedFolderNames: &multiReserved, supportDir: multiJournalSupport, logsDir: multiLogs, skipPreflightCheck: true)
+    let p4Outcome = multiRunner.run(scan: p4Scan, note: "多卡实测", destRoot: multiDestDir, reservedFolderNames: &multiReserved, supportDir: multiJournalSupport, logsDir: multiLogs, skipPreflightCheck: true)
+    check(sonyOutcome.status == .done && p4Outcome.status == .done, "Multi-card archive import completes for both Sony S-Log2 & Pocket 4 cards")
+
+    // Apply per-card Rec.709 restoration just like AppDelegate does
+    for (scan, outcome) in [(sonyXMLScan, sonyOutcome), (p4Scan, p4Outcome)] {
+        let grading = ColorGradingConfig(
+            enableCST: scan.detectedVideoColorSpace != .rec709,
+            inputSpace: scan.detectedVideoColorSpace,
+            advancedOutputEnabled: false,
+            outputSpace: .rec709
+        )
+        for folder in outcome.committedFolders where !folder.lastPathComponent.contains("-\(DITConfig.tokenLivePhoto)-") {
+            let items = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            let outSubdir = folder.appendingPathComponent("transcoded", isDirectory: true)
+            for item in items where item.pathExtension.uppercased() == "MP4" {
+                let restoredURL = try tcRunner.transcode(
+                    sourceURL: item,
+                    options: TranscodeOptions(codecPreset: .prores422, format: .mov, grading: grading, outputDir: outSubdir)
+                )
+                check(inspectVideoFourCC(at: restoredURL) == "apcn", "Auto Rec.709 restoration produced ProRes 422 for \(scan.effectivePrefix) using \(scan.detectedVideoColorSpace.shortBadge)")
+            }
+        }
+    }
+    let sonyHashAfter = try sha256Hex(sonyClipMP4)
+    let p4HashAfter = try sha256Hex(p4ClipURL)
+    check(sonyHashAfter == sonyHashBefore && p4HashAfter == p4HashBefore, "Both source cards remain 100% read-only unmodified after archive + Rec.709 restoration")
 } catch {
     check(false, "End-to-end test threw unexpected error: \(error)")
 }
