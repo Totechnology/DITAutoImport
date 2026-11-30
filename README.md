@@ -37,9 +37,18 @@
 | :---: | :---: |
 | ![Disconnected Carousel](docs/screenshots/tab1-disconnected-carousel.png) | ![Pocket 4 Connected](docs/screenshots/tab1-pocket4-connected.png) |
 
-| 多机并发识别 · 多卡独立自动匹配 709 | 二级页面 · 转码还原与技术 CST 工作台 | 三级页面 · 风格染色工作台（照片 & 视频） |
+| 多机并发识别 · `-709-` 同步还原进度 | 二级页面 · 转码还原与技术 CST 工作台 | 三级页面 · 固定画布 LUT 实时滑动调色台 |
 | :---: | :---: | :---: |
 | ![Multi Device Import](docs/screenshots/tab1-multi-device-import.png) | ![ProRes Log3G10 Transcode](docs/screenshots/tab2-prores-log3g10-transcode.png) | ![LUT Studio](docs/screenshots/tab3-lut-studio.png) |
+
+<details>
+<summary>点击展开更多界面：导卡弹窗（原片 / 仅 -709- / 两者都出）与视频 LUT 染色</summary>
+
+| 导卡视频导出方式确认弹窗（支持直出平级 `-709-` 目录） | 视频风格染色（Kodak Portra 400 · 实时滑动卷帘） |
+| :---: | :---: |
+| ![Import Decision Modal](docs/screenshots/tab1-import-modal.png) | ![Video Dyeing](docs/screenshots/tab3-video-dye.png) |
+
+</details>
 
 ---
 
@@ -60,22 +69,24 @@
 - **已完结任务**：仅在当次打开期间显示，退出软件重新打开后界面清爽归零（`~/Library/Logs/DITAutoImport/` 仍持久保存每次时间戳日志与 `--apply` 废纸篓回滚脚本）。
 - **中断待续传任务**：若拷贝中途拔卡或退出，`.partial` 暂存目录与 `journal.json` 持久保留，重启软件仍清晰可见；重新插卡自动校验已完成文件并仅续传剩余部分，也可点击「继续续传」。
 
-### 3. 「色彩还原」与「风格染色」两套清晰独立体系
-- **导卡页（安全归档 + 自动识别视频 709 还原）**：
-  - 检测到视频素材后，自动识别单张卡的视频色彩模式（包括读取 Sony `M4ROOT/CLIP/*.XML` 的 `CaptureGammaEquation` 与 DJI/Canon/Fuji/Lumix 机型曲线），多卡同步导入时各自匹配独立色彩曲线，一键直出标准 **`Rec.709`** 至 `/transcoded`。
+### 3. 「色彩还原」与「LUT 风格染色」两套清晰独立体系
+- **导卡页（点击「导入」弹窗选择 · 原片 / 仅 `-709-` / 两者都出）**：
+  - 检测到常规视频素材后，点击 **`导入`** 弹出博朗确认框，支持选择：**`仅导出原片（默认）`**、**`仅导出还原 Rec.709`（跳过 Log 原片直出 `{设备名}-{拍摄日期}-709-{备注}`）**、**`原片与 Rec.709 两者都出`**（自动识别 Sony XML `CaptureGammaEquation` 与 DJI / Canon / Fuji / Lumix 机型曲线；Pocket 3.04s 实况短片继续生成实况照片）。
 - **转码还原页 (`转码还原` · ProRes 全系 + 技术 CST)**：
   - **Apple ProRes 全系列 (`.mov`)**：`ProRes 422 Proxy` · `ProRes 422 LT` · `ProRes 422` · `ProRes 422 HQ` · `ProRes 4444` · `ProRes 4444 XQ`（原生 CoreImage 16-bit half-float + AVFoundation GPU 编码）
   - **多厂商技术色彩空间转换 (CST)**：预设 22 种配置，默认将厂商 Log 还原至 **`Rec.709`（含高光滚降）**；勾选 **「进阶」** 可直接互转至 **`RED Log3G10 / RWG`、`DaVinci Wide Gamut`、`ARRI LogC3/C4`、`ACEScct`**。
   - **HandBrake 1.11.2 扩展编码**：`Avid DNxHR (LB/SQ/HQ/HQX 10-bit/444)` · `H.265 Apple VideoToolbox 10-bit` · `x265 10-bit / 12-bit` · `x264 10-bit` · `SVT-AV1 10-bit` · `VP9 10-bit` · `FFV1 数学无损`。
-- **风格染色页 (`风格染色` · 照片 + 视频统一创意 LUT 工作台)**：
-  - 左侧独立染色页面，同时支持 **`照片染色`**（JPG / HEIC / RAW `CIRAWFilter`，支持 `仅 JPG` / `仅解 RAW` / `JPG+RAW` 策略与完整 EXIF 保留）与 **`视频染色`**（MP4 / MOV / MXF → ProRes / H.265 10-bit），内置 4 款原创胶片 LUT 并支持持久导入 `.cube` 3D LUT、强度调节与异步零卡顿实时前后对比预览（参见 ![Video Dyeing](docs/screenshots/tab3-video-dye.png)），原片 100% 只读保留。
+- **LUT 风格染色页 (`LUT` · 12 款电影/胶片曲线 + 120fps 滑动卷帘工作台)**：
+  - 固定精密几何画布，支持 **`照片染色`**（JPG / HEIC / RAW `CIRAWFilter`）与 **`视频染色`**（MP4 / MOV / MXF → ProRes / H.265 10-bit）。
+  - 内置 **12 款** 33³ 胶片 LUT：**富士 6 款**（Classic Neg / Classic Chrome / Eterna 开源电影 / Velvia 50 / Pro 400H / ACROS 100）、**柯达 4 款**（Portra 400 / Kodak 2383 / Gold 200 / CineStill 800T）、**拍立得 2 款**（SX-70 / 600），并支持导入 `.cube` 3D LUT。
+  - 基于共享 Metal GPU 上下文、Cube 启动预热、硬件缩略图直解与图层透明度混合，实现**实时左右滑动卷帘预览**、**「按住看原图」**与 **0%–100% 无极强度拖动 120fps 零卡顿**。
 
 ---
 
 ## 安装使用 Installation
 
 ### 方式 A：直接下载 `.dmg` 安装（推荐 · Apple Silicon & Intel 通用）
-1. 前往本仓库 [Releases](../../releases) 下载最新的 **`DITAutoImport-v1.4.0-Universal.dmg`**，双击挂载后将 **`DITAutoImport.app`** 拖入右侧 **`Applications`** 文件夹即可。
+1. 前往本仓库 [Releases](../../releases) 下载最新的 **`DITAutoImport-v1.5.0-Universal.dmg`**，双击挂载后将 **`DITAutoImport.app`** 拖入右侧 **`Applications`** 文件夹即可。
 2. **首次打开若遇到 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」**：
    因开源个人项目未配置付费 Apple 公证签名，执行以下任一操作放行一次即可：
    ```bash

@@ -17,7 +17,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         switch self {
         case .ditImport: return "导卡"
         case .transcode: return "转码还原"
-        case .lutStudio: return "风格染色"
+        case .lutStudio: return "LUT"
         }
     }
 
@@ -117,10 +117,10 @@ final class AppState: ObservableObject {
     var isSnapshotPreview: Bool = false
     @Published var activeTab: AppTab = .ditImport
 
-    // Shared Creative LUT Library Cache (for Tab 3 风格染色)
+    // Shared Creative LUT Library Cache
     @Published var availableLUTs: [LUTItem] = LUTLibrary.shared.allLUTs()
 
-    // Tab 1: DIT Import + Auto Video Rec.709 Restoration State
+    // Tab 1: DIT Import State
     @Published var recognizedScans: [ScanResult] = []
     @Published var selectedScanPaths: Set<String> = []
     @Published var unrecognizedDevices: [String] = []
@@ -131,12 +131,12 @@ final class AppState: ObservableObject {
     @Published var destURL: URL = DestinationBookmarkStore.defaultDesktopURL
     @Published var lastSavedURL: URL?
 
-    // Tab 1: Video Auto-Detection -> Standard Rec.709 Restoration
-    @Published var autoTranscodeOnImport: Bool = false
+    // Tab 1: Modal Video Export Mode Confirmation (triggered when clicking "导入" if card contains videos)
+    @Published var showImportModeSheet: Bool = false
+    @Published var importVideoExportMode: VideoImportExportMode = .originalOnly
     @Published var importTranscodeCodec: TranscodeCodecPreset = .prores422
-    /// `nil` means auto-detect per card (`scan.detectedVideoColorSpace`); non-nil overrides all cards' input Log. Output is always Rec.709.
+    /// `nil` means auto-detect per card (`scan.detectedVideoColorSpace`); non-nil overrides input Log. Output is always Rec.709.
     @Published var importVideoColorOverride: ColorSpaceProfile? = nil
-    @Published var skipLiveClipsWhenTranscodingImport: Bool = true
     @Published var isRestoringVideosOnImport: Bool = false
     @Published var importRestoreProgress: Double = 0.0
 
@@ -161,7 +161,7 @@ final class AppState: ObservableObject {
     @Published var aliasInputText: String = ""
     @Published var aliasScope: AliasScope = .cardOnly
 
-    // Tab 2: Technical Transcode & Color Space Restoration (CST only, no creative LUT clutter)
+    // Tab 2: Technical Transcode & Color Space Restoration (CST only)
     @Published var selectedTranscodeCategory: TranscodeCategory = .prores
     @Published var transcodeItems: [TranscodeQueueItem] = []
     @Published var transcodeOptions: TranscodeOptions = TranscodeOptions()
@@ -172,12 +172,13 @@ final class AppState: ObservableObject {
     @Published var transcodeFPS: Double?
     @Published var transcodeETA: String?
 
-    // Tab 3: Creative LUT Dyeing Studio (Photos + Videos)
+    // Tab 3: Fixed-Canvas LUT Studio (12 Built-in Film LUTs + Swipe Preview + GPU Opacity Blending)
     @Published var dyeMediaMode: DyeMediaMode = .photo
+    @Published var selectedLUTBrand: LUTBrandGroup = .all
     @Published var dyeLUTID: String? = LUTLibrary.defaultBuiltInID
     @Published var dyeLUTIntensity: Double = 0.85
 
-    // Tab 3 - Photo Dyeing Queue
+    // Tab 3 - Photo Queue
     @Published var photoLUTItems: [PhotoLUTQueueItem] = []
     @Published var photoLUTStrategy: PhotoLUTTargetStrategy = .jpgOnly
     @Published var photoLUTExportFormat: PhotoExportFormat = .jpegHigh
@@ -188,7 +189,7 @@ final class AppState: ObservableObject {
     @Published var photoLUTStatusText: String = "添加 JPG / HEIC / RAW 照片后即可套用 LUT 无损导出"
     @Published var previewPhotoURL: URL?
 
-    // Tab 3 - Video Dyeing Queue
+    // Tab 3 - Video Queue
     @Published var videoDyeItems: [TranscodeQueueItem] = []
     @Published var videoDyeCodec: TranscodeCodecPreset = .prores422HQ
     @Published var videoDyeContainer: TranscodeContainer = .mov
@@ -199,11 +200,11 @@ final class AppState: ObservableObject {
     @Published var videoDyeProgress: Double = 0.0
     @Published var videoDyeFPS: Double?
     @Published var videoDyeETA: String?
-    @Published var videoDyeStatusText: String = "添加 MP4 / MOV / MXF 视频后即可套用 LUT 风格渲染导出"
+    @Published var videoDyeStatusText: String = "添加 MP4 / MOV / MXF 视频后即可套用 LUT 渲染导出"
     @Published var previewVideoURL: URL?
 
     // Callbacks (Tab 1)
-    var onStartImport: (([ScanResult], String, URL) -> Void)?
+    var onStartImport: (([ScanResult], String, URL, VideoImportExportMode, TranscodeCodecPreset, ColorSpaceProfile?) -> Void)?
     var onCancelImportRestore: (() -> Void)?
     var onPickManualSource: (() -> Void)?
     var onPickDestination: (() -> Void)?
@@ -225,7 +226,7 @@ final class AppState: ObservableObject {
     var onStartTranscode: (() -> Void)?
     var onCancelTranscode: (() -> Void)?
 
-    // Callbacks (Tab 3 - LUT Library + Photo & Video Dyeing)
+    // Callbacks (Tab 3 - LUT Studio)
     var onImportCubeLUT: (() -> Void)?
     var onDeleteCustomLUT: ((String) -> Void)?
 
@@ -281,6 +282,14 @@ final class AppState: ObservableObject {
         selectedScans.reduce(0) { $0 + $1.nonLiveVideoFilesCount }
     }
 
+    var filteredLUTs: [LUTItem] {
+        switch selectedLUTBrand {
+        case .all: return availableLUTs
+        case .custom: return availableLUTs.filter { !$0.isBuiltIn }
+        default: return availableLUTs.filter { $0.brandGroup == selectedLUTBrand }
+        }
+    }
+
     var importDetectedColorSummary: String {
         if let override = importVideoColorOverride {
             return override == .rec709 ? "手动：标准 Rec.709" : "手动：\(override.shortBadge)"
@@ -304,7 +313,7 @@ final class AppState: ObservableObject {
 
     var importDisabledReason: String? {
         if isJobRunning { return nil }
-        if recognizedScans.isEmpty { return "请接入相机 / 存储卡，或点击顶部「手动选卡」" }
+        if recognizedScans.isEmpty { return "请接入相机 / 存储卡，或点击上方「手动选卡」" }
         if selectedScans.isEmpty { return "请先点击设备卡片选中至少一张存储卡" }
         if sanitizedNote.isEmpty { return "请填写上方「出行备注」（用于生成规范归档目录）" }
         if let pre = preflightResult, !pre.ok {
@@ -319,6 +328,48 @@ final class AppState: ObservableObject {
         guard !sanitizedNote.isEmpty else { return false }
         guard let pre = preflightResult, pre.ok else { return false }
         return true
+    }
+
+    /// Triggered by clicking the primary "导入" button
+    func requestImportAction() {
+        guard canStartImport else { return }
+        if selectedRegularVideoCount > 0 {
+            importVideoExportMode = .originalOnly
+            showImportModeSheet = true
+        } else {
+            onStartImport?(selectedScans, sanitizedNote, destURL, .originalOnly, importTranscodeCodec, nil)
+        }
+    }
+
+    /// Generates folder preview names for a specific video export mode (used inside ImportVideoModeSheet)
+    func previewFolders(for mode: VideoImportExportMode) -> [String] {
+        let scans = selectedScans
+        guard !scans.isEmpty else { return [] }
+        let note = sanitizedNote.isEmpty ? "{备注}" : sanitizedNote
+        var seen = Set<String>()
+        var names: [String] = []
+
+        for scan in scans {
+            for f in scan.files {
+                let isRegularVideo = f.isVideoAsset && f.category != .livephoto
+                let isVideoSidecar = f.isSidecar && f.category != .livephoto
+
+                if isRegularVideo {
+                    if mode == .originalOnly || mode == .both {
+                        let origName = "\(scan.effectivePrefix)-\(f.shootDate)-\(f.category.token)-\(note)"
+                        if seen.insert(origName).inserted { names.append(origName) }
+                    }
+                    if mode == .rec709Only || mode == .both {
+                        let recName = "\(scan.effectivePrefix)-\(f.shootDate)-\(DITConfig.token709)-\(note)"
+                        if seen.insert(recName).inserted { names.append(recName) }
+                    }
+                } else if !isVideoSidecar || mode != .rec709Only {
+                    let name = "\(scan.effectivePrefix)-\(f.shootDate)-\(f.category.token)-\(note)"
+                    if seen.insert(name).inserted { names.append(name) }
+                }
+            }
+        }
+        return names.sorted()
     }
 
     // Tab 2 checks
@@ -338,7 +389,7 @@ final class AppState: ObservableObject {
         return transcodeItems.contains { $0.status == .pending || $0.status == .failed || $0.status == .cancelled || $0.status == .done }
     }
 
-    // Tab 3 shared grading config (creative LUT only, zero CST clutter)
+    // Tab 3 shared grading config
     var dyeGradingConfig: ColorGradingConfig {
         ColorGradingConfig(
             enableCST: false,
@@ -380,21 +431,7 @@ final class AppState: ObservableObject {
     }
 
     var previewFolderNames: [String] {
-        let scans = selectedScans
-        guard !scans.isEmpty else { return [] }
-        let note = sanitizedNote.isEmpty ? "{备注}" : sanitizedNote
-        var seen = Set<String>()
-        var names: [String] = []
-        for scan in scans {
-            for f in scan.files {
-                let name = "\(scan.effectivePrefix)-\(f.shootDate)-\(f.category.token)-\(note)"
-                if !seen.contains(name) {
-                    seen.insert(name)
-                    names.append(name)
-                }
-            }
-        }
-        return names.sorted()
+        previewFolders(for: .originalOnly)
     }
 
     func refreshAvailableLUTs() {

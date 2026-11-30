@@ -132,4 +132,35 @@ public final class RunLog {
         let text = lines.joined(separator: "\n") + "\n"
         try? text.write(to: logURL, atomically: true, encoding: .utf8)
     }
+
+    /// Appends additional committed folders (such as `-709-` restoration outputs) to an existing log and rollback script.
+    public static func appendExtraFoldersToLogAndRollback(
+        logURL: URL,
+        rollbackURL: URL,
+        extraFolders: [URL]
+    ) {
+        guard !extraFolders.isEmpty else { return }
+        let ts = ISO8601DateFormatter().string(from: Date())
+        var logExtra = ""
+        for folder in extraFolders {
+            logExtra += "[\(ts)] REC709_COMMIT \(folder.path)\n"
+        }
+        if let fh = try? FileHandle(forWritingTo: logURL) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: Data(logExtra.utf8))
+            try? fh.close()
+        }
+
+        guard var script = try? String(contentsOf: rollbackURL, encoding: .utf8) else { return }
+        script = script.replacingOccurrences(of: "echo \"无可回滚的目标目录或文件\"\n", with: "")
+        for folder in extraFolders {
+            let escaped = folder.path.replacingOccurrences(of: "\"", with: "\\\"")
+            let line = "move_to_trash \"\(escaped)\"\n"
+            if !script.contains(line) {
+                script += line
+            }
+        }
+        try? script.write(to: rollbackURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: rollbackURL.path)
+    }
 }

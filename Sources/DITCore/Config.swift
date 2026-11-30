@@ -13,6 +13,7 @@ public struct DITConfig {
     public static let tokenCLog = "clog"
     public static let tokenFLog = "flog"
     public static let tokenVLog = "vlog"
+    public static let token709 = "709"
 
     public static let liveTargetDurationSeconds: Double = 3.04
     public static let liveDurationToleranceSeconds: Double = 0.005

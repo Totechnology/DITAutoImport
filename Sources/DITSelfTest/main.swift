@@ -468,10 +468,11 @@ do {
     )
     check(inspectVideoFourCC(at: prores4444URL) == "ap4h", "ProRes 4444 (.mov, ap4h) + S-Log3 -> DaVinci Wide Gamut verified")
 
-    // 6d. LUTLibrary: built-ins, custom .cube import, persistence reload & delete
+    // 6d. LUTLibrary: 12 built-in film LUTs (Fujifilm/Kodak/Polaroid), custom .cube import, persistence reload & delete
     let lutLibSupport = tmpBase.appendingPathComponent("LUTSupport", isDirectory: true)
     let lutLib = LUTLibrary(baseSupportDir: lutLibSupport)
-    check(lutLib.allLUTs().count == 4, "LUTLibrary ships with 4 built-in creative LUTs")
+    check(lutLib.allLUTs().count == 12, "LUTLibrary ships with 12 built-in creative LUTs (Fuji/Kodak/Polaroid)")
+    check(lutLib.luts(in: .fujifilm).count == 6 && lutLib.luts(in: .kodak).count == 4 && lutLib.luts(in: .polaroid).count == 2, "Brand groups match 6 Fujifilm + 4 Kodak + 2 Polaroid LUTs")
 
     let lutFile = tmpBase.appendingPathComponent("warm_test.cube")
     let cubeContent = """
@@ -489,7 +490,7 @@ do {
     try cubeContent.write(to: lutFile, atomically: true, encoding: .utf8)
     let importedLUT = try lutLib.importCubeFile(from: lutFile, customName: "自测暖调LUT")
     let reloadedLib = LUTLibrary(baseSupportDir: lutLibSupport)
-    check(reloadedLib.allLUTs().count == 5 && reloadedLib.item(for: importedLUT.id)?.name == "自测暖调LUT", "LUTLibrary imports & persists custom .cube file")
+    check(reloadedLib.allLUTs().count == 13 && reloadedLib.item(for: importedLUT.id)?.name == "自测暖调LUT", "LUTLibrary imports & persists custom .cube file")
 
     // 6e. PhotoLUTProcessor: EXIF preservation, non-destructive output to /lut, strategy filtering & live preview pair
     let srcPhotoURL = tmpBase.appendingPathComponent("DSC00088.JPG")
@@ -533,7 +534,7 @@ do {
     check(pair.before.width > 0 && pair.after.width == pair.before.width, "PhotoLUTProcessor renders live before/after comparison pair")
 
     try reloadedLib.deleteCustomLUT(id: importedLUT.id)
-    check(reloadedLib.allLUTs().count == 4, "LUTLibrary deletes custom LUT cleanly")
+    check(reloadedLib.allLUTs().count == 12, "LUTLibrary deletes custom LUT cleanly")
 
     // 6f. HandBrake H.265 10-bit & uniqueness collision check
     var sawHBProg = false
@@ -675,6 +676,128 @@ do {
     let sonyHashAfter = try sha256Hex(sonyClipMP4)
     let p4HashAfter = try sha256Hex(p4ClipURL)
     check(sonyHashAfter == sonyHashBefore && p4HashAfter == p4HashBefore, "Both source cards remain 100% read-only unmodified after archive + Rec.709 restoration")
+
+    // 6l. All 12 Film LUTs valid generation + Metal full-intensity single-frame preview speed
+    let previewSample840 = PhotoLUTProcessor.makeCalibrationSampleCGImage(width: 840, height: 520)
+    var renderedDistinctCount = 0
+    let beforeSampleBytes = previewSample840.dataProvider?.data as Data?
+    var totalLUTRenderMs: Double = 0
+    for lutItem in reloadedLib.allLUTs() {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let outCG = PhotoLUTProcessor.renderFullIntensityLUT(baseCGImage: previewSample840, lutID: lutItem.id, lutLibrary: reloadedLib)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        totalLUTRenderMs += elapsedMs
+        if (outCG.dataProvider?.data as Data?) != beforeSampleBytes {
+            renderedDistinctCount += 1
+        }
+    }
+    let avgMs = totalLUTRenderMs / Double(reloadedLib.allLUTs().count)
+    check(renderedDistinctCount == 12, "All 12 built-in Fujifilm/Kodak/Polaroid LUTs produce valid & distinct 3D film color grades (avg \(String(format: "%.1f", avgMs))ms)")
+
+    // 6m. 3-Mode Video Import Decision Test (.rec709Only vs .both) -> Flat `-709-` Folders + Rollback
+    let mode709CardDir = tmpBase.appendingPathComponent("MODE709_SONY_CARD", isDirectory: true)
+    let m709ClipDir = mode709CardDir.appendingPathComponent("PRIVATE/M4ROOT/CLIP", isDirectory: true)
+    let m709PhotoDir = mode709CardDir.appendingPathComponent("DCIM/10061015", isDirectory: true)
+    try fm.createDirectory(at: m709ClipDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: m709PhotoDir, withIntermediateDirectories: true)
+    let m709MP4 = m709ClipDir.appendingPathComponent("C0010.MP4")
+    try fm.copyItem(at: tcSrc, to: m709MP4)
+    try #"<Item name="CaptureGammaEquation" value="s-log3-cine"/>"#.write(
+        to: m709ClipDir.appendingPathComponent("C0010M01.XML"),
+        atomically: true,
+        encoding: .utf8
+    )
+    let m709JPG = m709PhotoDir.appendingPathComponent("DSC00010.JPG")
+    try fm.copyItem(at: srcPhotoURL, to: m709JPG)
+
+    let m709Scan = Scanner.scan(root: mode709CardDir, volumeUUIDOverride: "VOL-M709", usbHintModel: "ILCE-6700", aliasStore: .shared)
+    let m709HashVideo = try sha256Hex(m709MP4)
+    let m709HashPhoto = try sha256Hex(m709JPG)
+
+    // Case 1: `.rec709Only` -> copies JPG to `-jpg-`, skips `-slog3-`, exports ProRes into flat `-709-` folder, records rollback
+    let destRecOnly = tmpBase.appendingPathComponent("Dest_Rec709Only", isDirectory: true)
+    var recOnlyReserved = Set<String>()
+    let recOnlyOutcome = multiRunner.run(
+        scan: m709Scan,
+        note: "阳朔",
+        destRoot: destRecOnly,
+        reservedFolderNames: &recOnlyReserved,
+        supportDir: multiJournalSupport,
+        logsDir: multiLogs,
+        skipPreflightCheck: true,
+        excludeNonLiveVideos: true
+    )
+    let recExportOnly = Rec709ImportExporter.export(
+        scan: m709Scan,
+        note: "阳朔",
+        destRoot: destRecOnly,
+        codec: .prores422,
+        inputColorOverride: nil,
+        reservedFolderNames: &recOnlyReserved,
+        runner: tcRunner
+    )
+    RunLog.appendExtraFoldersToLogAndRollback(
+        logURL: recOnlyOutcome.logURL,
+        rollbackURL: recOnlyOutcome.rollbackURL,
+        extraFolders: recExportOnly.committedFolders
+    )
+    let recOnlyDirs = try fm.contentsOfDirectory(atPath: destRecOnly.path).sorted()
+    let hasJpgDirOnly = recOnlyDirs.contains("A6700-20261015-jpg-阳朔")
+    let has709DirOnly = recOnlyDirs.contains(where: { $0.hasPrefix("A6700-") && $0.hasSuffix("-709-阳朔") })
+    let hasNoSlog3InRecOnly = !recOnlyDirs.contains(where: { $0.contains("-slog3-") })
+    let rollbackScriptContent = try String(contentsOf: recOnlyOutcome.rollbackURL, encoding: .utf8)
+    let rollbackHas709 = rollbackScriptContent.contains("-709-阳朔")
+    check(
+        recOnlyOutcome.status == .done &&
+        recExportOnly.doneCount == 1 &&
+        hasJpgDirOnly && has709DirOnly && hasNoSlog3InRecOnly && rollbackHas709,
+        "Mode .rec709Only creates flat `-709-` & `-jpg-`, skips raw `-slog3-`, and updates rollback script"
+    )
+
+    // Case 2: `.both` -> creates BOTH `-slog3-` AND sibling `-709-`, then re-running triggers `-02` collision suffix
+    let destBoth = tmpBase.appendingPathComponent("Dest_Both", isDirectory: true)
+    var bothReserved = Set<String>()
+    let bothArchive = multiRunner.run(
+        scan: m709Scan,
+        note: "阳朔",
+        destRoot: destBoth,
+        reservedFolderNames: &bothReserved,
+        supportDir: multiJournalSupport,
+        logsDir: multiLogs,
+        skipPreflightCheck: true,
+        excludeNonLiveVideos: false
+    )
+    let both709 = Rec709ImportExporter.export(
+        scan: m709Scan,
+        note: "阳朔",
+        destRoot: destBoth,
+        codec: .prores422HQ,
+        inputColorOverride: nil,
+        reservedFolderNames: &bothReserved,
+        runner: tcRunner
+    )
+    // Second `-709-` run at same destination must auto-suffix `-02`
+    let both709Again = Rec709ImportExporter.export(
+        scan: m709Scan,
+        note: "阳朔",
+        destRoot: destBoth,
+        codec: .prores422HQ,
+        inputColorOverride: nil,
+        reservedFolderNames: &bothReserved,
+        runner: tcRunner
+    )
+    let bothDirs = try fm.contentsOfDirectory(atPath: destBoth.path)
+    check(
+        bothArchive.status == .done &&
+        both709.doneCount == 1 &&
+        bothDirs.contains(where: { $0.contains("-slog3-阳朔") }) &&
+        bothDirs.contains(where: { $0.hasSuffix("-709-阳朔") }) &&
+        both709Again.committedFolders.first?.lastPathComponent.hasSuffix("-709-阳朔-02") == true,
+        "Mode .both creates sibling `-slog3-` and `-709-` folders with `-02` collision safety"
+    )
+    let m709HashVideoAfter = try sha256Hex(m709MP4)
+    let m709HashPhotoAfter = try sha256Hex(m709JPG)
+    check(m709HashVideoAfter == m709HashVideo && m709HashPhotoAfter == m709HashPhoto, "Source card untouched after .rec709Only and .both runs")
 } catch {
     check(false, "End-to-end test threw unexpected error: \(error)")
 }

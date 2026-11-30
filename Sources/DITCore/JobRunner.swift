@@ -39,6 +39,7 @@ public final class JobRunner {
         logsDir: URL = RunLog.defaultLogsDir(),
         failAfterFiles: Int? = nil,
         skipPreflightCheck: Bool = false,
+        excludeNonLiveVideos: Bool = false,
         progress: ((JobProgress) -> Void)? = nil
     ) -> JobOutcome {
         let fm = FileManager.default
@@ -84,11 +85,77 @@ public final class JobRunner {
             journal.errorMessage = nil
             runLog.logEvent("断点续传启动 jobId=\(jobId) device=\(scan.device.rawValue) files=\(scan.files.count)")
         } else {
+            let effectiveFiles = excludeNonLiveVideos
+                ? scan.files.filter { !($0.isVideoAsset && $0.category != .livephoto) && !($0.isSidecar && $0.category != .livephoto) }
+                : scan.files
+
+            if effectiveFiles.isEmpty {
+                do {
+                    try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+                } catch {
+                    let msg = "创建目标目录失败: \(error.localizedDescription)"
+                    runLog.logEvent(msg)
+                    runLog.writeErrorReport(title: "初始化失败", detail: msg)
+                    return JobOutcome(
+                        jobId: jobId, status: .failed, committedFolders: [],
+                        totalCopiedFiles: 0, totalBytes: 0, liveGeneratedCount: 0,
+                        skippedResumeCount: 0, logURL: runLog.logURL, rollbackURL: runLog.rollbackURL,
+                        errorMessage: msg
+                    )
+                }
+                runLog.logEvent("跳过原片视频拷贝，准备直接导出 Rec.709（jobId=\(jobId)）")
+                runLog.writeRollbackScript()
+                progress?(JobProgress(
+                    jobId: jobId,
+                    stage: .done,
+                    copiedCount: 0,
+                    totalFiles: 0,
+                    verifiedCount: 0,
+                    liveCompleted: 0,
+                    liveTotal: 0,
+                    skippedResumeCount: 0,
+                    message: "准备直出 Rec.709"
+                ))
+                return JobOutcome(
+                    jobId: jobId,
+                    status: .done,
+                    committedFolders: [],
+                    totalCopiedFiles: 0,
+                    totalBytes: 0,
+                    liveGeneratedCount: 0,
+                    skippedResumeCount: 0,
+                    logURL: runLog.logURL,
+                    rollbackURL: runLog.rollbackURL,
+                    errorMessage: nil
+                )
+            }
+
+            let effectiveScan = excludeNonLiveVideos
+                ? ScanResult(
+                    device: scan.device,
+                    vendor: scan.vendor,
+                    detectedModelRaw: scan.detectedModelRaw,
+                    detectedModelToken: scan.detectedModelToken,
+                    customAlias: scan.customAlias,
+                    detectedVideoColorSpace: scan.detectedVideoColorSpace,
+                    detectedVideoColorReason: scan.detectedVideoColorReason,
+                    rootPath: scan.rootPath,
+                    volumeUUID: scan.volumeUUID,
+                    volumeName: scan.volumeName,
+                    totalCapacityBytes: scan.totalCapacityBytes,
+                    files: effectiveFiles,
+                    skipped: scan.skipped,
+                    warnings: scan.warnings,
+                    batches: scan.batches,
+                    fingerprint: scan.fingerprint
+                )
+                : scan
+
             let cleanOverride = deviceNameOverride
                 .map { NoteSanitizer.sanitize($0) }
                 .flatMap { $0.isEmpty ? nil : $0 }
             plans = Planner.buildPlans(
-                scan: scan,
+                scan: effectiveScan,
                 sanitizedNote: sanitizedNote,
                 destRoot: destRoot,
                 reservedNames: &reservedFolderNames,

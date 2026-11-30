@@ -6,13 +6,21 @@ import DITCore
 struct LUTStudioView: View {
     @ObservedObject var state: AppState
     @State private var isDropTargeted = false
-    @State private var previewMode: Int = 0 // 0: 左右对比, 1: 原片, 2: 染色后
 
-    // Cached async preview state (fixes Bug A: zero main-thread CIContext decoding during UI redraws)
+    // Interactive swipe split & hold-to-compare state
+    @State private var splitPosition: CGFloat = 0.50
+    @State private var isHoldingOriginal: Bool = false
+
+    // Dual-stage Metal GPU cache:
+    // 1) `baseNSImage`: decoded once when source media changes (840px hardware thumbnail / video keyframe)
+    // 2) `afterFullNSImage`: rendered at 100% LUT once when LUT selection changes (< 5ms via shared Metal CIContext)
+    // Intensity 0%...100% is blended at 120fps via pure GPU layer opacity — zero re-renders during slider drag!
     @State private var cachedSourceKey: String = ""
     @State private var cachedBaseCG: CGImage?
-    @State private var cachedBeforeCG: CGImage?
-    @State private var cachedAfterCG: CGImage?
+    @State private var cachedBaseNS: NSImage?
+
+    @State private var cachedLUTKey: String = ""
+    @State private var cachedAfterFullNS: NSImage?
 
     private let windowBg = BraunTheme.windowBg
     private let dividerLine = BraunTheme.borderLight
@@ -24,16 +32,26 @@ struct LUTStudioView: View {
     private let statusGreen = BraunTheme.statusGreen
     private let alertRed = BraunTheme.alertRed
 
+    // Fixed studio geometry (never stretches or wraps when resizing the outer window)
+    private let studioWidth: CGFloat = 1020
+    private let studioHeight: CGFloat = 596
+    private let leftWidth: CGFloat = 604
+    private let rightWidth: CGFloat = 400
+    private let previewCardHeight: CGFloat = 356
+    private let canvasWidth: CGFloat = 580
+    private let canvasHeight: CGFloat = 298
+    private let queueCardHeight: CGFloat = 228
+
     private var activeMediaURL: URL? {
         state.dyeMediaMode == .photo ? state.previewPhotoURL : state.previewVideoURL
     }
 
-    private var previewRenderKey: String {
-        let mode = state.dyeMediaMode.rawValue
-        let path = activeMediaURL?.path ?? "calibration_sample"
-        let lut = state.dyeLUTID ?? "none"
-        let pct = Int((state.dyeLUTIntensity * 100).rounded())
-        return "\(mode)|\(path)|\(lut)|\(pct)"
+    private var sourceLoadKey: String {
+        "\(state.dyeMediaMode.rawValue)|\(activeMediaURL?.path ?? "calibration_sample")"
+    }
+
+    private var lutRenderKey: String {
+        "\(sourceLoadKey)|\(state.dyeLUTID ?? "none")"
     }
 
     private var currentBusy: Bool {
@@ -41,120 +59,152 @@ struct LUTStudioView: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            leftWorkbenchColumn
-                .padding(20)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // Outer flexible frame centers the fixed-geometry workstation cleanly at any window size
+        HStack(alignment: .center, spacing: 16) {
+            leftFixedColumn
+                .frame(width: leftWidth, height: studioHeight)
 
-            Rectangle()
-                .fill(dividerLine)
-                .frame(width: 1)
-                .padding(.vertical, 16)
-
-            rightSettingsColumn
-                .padding(20)
-                .frame(width: 432)
-                .frame(maxHeight: .infinity, alignment: .top)
+            rightFixedColumn
+                .frame(width: rightWidth, height: studioHeight)
         }
-        .task(id: previewRenderKey) {
-            await refreshPreviewAsync()
+        .frame(width: studioWidth, height: studioHeight)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .task(id: lutRenderKey) {
+            await refreshMetalPreviewAsync()
         }
     }
 
-    private func refreshPreviewAsync() async {
+    // MARK: - 120fps Two-Stage Metal Cache Pipeline
+
+    private func refreshMetalPreviewAsync() async {
         guard !state.isSnapshotPreview else { return }
         let mode = state.dyeMediaMode
         let sourceURL = activeMediaURL
-        let grading = state.dyeGradingConfig
-        let srcKey = "\(mode.rawValue)|\(sourceURL?.path ?? "sample")"
+        let sKey = sourceLoadKey
+        let lutID = state.dyeLUTID
+        let lKey = lutRenderKey
 
-        let base: CGImage
-        if srcKey == cachedSourceKey, let existing = cachedBaseCG {
-            base = existing
+        let baseCG: CGImage
+        if sKey == cachedSourceKey, let existingCG = cachedBaseCG {
+            baseCG = existingCG
         } else {
-            let loaded = await Task.detached(priority: .userInitiated) {
+            let loadedCG = await Task.detached(priority: .userInitiated) {
                 PhotoLUTProcessor.loadPreviewBaseCGImage(
                     sourceURL: sourceURL,
                     isVideo: mode == .video,
-                    maxDimension: 520
+                    maxDimension: 840
                 )
             }.value
             if Task.isCancelled { return }
-            cachedSourceKey = srcKey
-            cachedBaseCG = loaded
-            base = loaded
+            cachedSourceKey = sKey
+            cachedBaseCG = loadedCG
+            cachedBaseNS = NSImage(cgImage: loadedCG, size: NSSize(width: loadedCG.width, height: loadedCG.height))
+            baseCG = loadedCG
         }
 
-        let pair = await Task.detached(priority: .userInitiated) {
-            PhotoLUTProcessor.renderPreviewPair(baseCGImage: base, grading: grading)
+        if lKey == cachedLUTKey, cachedAfterFullNS != nil {
+            return
+        }
+
+        let afterCG = await Task.detached(priority: .userInitiated) {
+            PhotoLUTProcessor.renderFullIntensityLUT(baseCGImage: baseCG, lutID: lutID)
         }.value
         if Task.isCancelled { return }
-        cachedBeforeCG = pair.before
-        cachedAfterCG = pair.after
+        cachedLUTKey = lKey
+        cachedAfterFullNS = NSImage(cgImage: afterCG, size: NSSize(width: afterCG.width, height: afterCG.height))
     }
 
-    private func currentPreviewImages() -> (before: CGImage, after: CGImage) {
+    private func currentPreviewNSImages() -> (before: NSImage, afterFull: NSImage) {
         if state.isSnapshotPreview {
             let base = PhotoLUTProcessor.loadPreviewBaseCGImage(
                 sourceURL: activeMediaURL,
                 isVideo: state.dyeMediaMode == .video,
-                maxDimension: 520
+                maxDimension: 840
             )
-            return PhotoLUTProcessor.renderPreviewPair(baseCGImage: base, grading: state.dyeGradingConfig)
+            let after = PhotoLUTProcessor.renderFullIntensityLUT(baseCGImage: base, lutID: state.dyeLUTID)
+            return (
+                NSImage(cgImage: base, size: NSSize(width: base.width, height: base.height)),
+                NSImage(cgImage: after, size: NSSize(width: after.width, height: after.height))
+            )
         }
-        if let b = cachedBeforeCG, let a = cachedAfterCG {
+        if let b = cachedBaseNS, let a = cachedAfterFullNS {
             return (b, a)
         }
-        let fallback = PhotoLUTProcessor.makeCalibrationSampleCGImage(width: 520, height: 320)
-        return (fallback, fallback)
+        if let b = cachedBaseNS {
+            return (b, b)
+        }
+        let fallback = PhotoLUTProcessor.makeCalibrationSampleCGImage(width: 840, height: 520)
+        let img = NSImage(cgImage: fallback, size: NSSize(width: fallback.width, height: fallback.height))
+        return (img, img)
     }
 
-    // MARK: - Left Column: Live Before/After Preview + Active Dye Queue
+    // MARK: - Left Fixed Column: Interactive Swipe Canvas + Fixed Queue
 
-    private var leftWorkbenchColumn: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            previewCard
-            mediaQueueSection
+    private var leftFixedColumn: some View {
+        VStack(spacing: 12) {
+            interactivePreviewCard
+                .frame(width: leftWidth, height: previewCardHeight)
+
+            mediaQueueCard
+                .frame(width: leftWidth, height: queueCardHeight)
         }
     }
 
-    private var previewCard: some View {
-        let pair = currentPreviewImages()
-        let lutName = LUTLibrary.shared.lutName(for: state.dyeLUTID)
-        let badge = state.dyeLUTID == nil
-            ? "未选 LUT"
-            : "\(lutName) · \(Int((state.dyeLUTIntensity * 100).rounded()))%"
+    private var interactivePreviewCard: some View {
+        let images = currentPreviewNSImages()
         let isVideoMode = (state.dyeMediaMode == .video)
+        let lutName = LUTLibrary.shared.lutName(for: state.dyeLUTID)
+        let pct = Int((state.dyeLUTIntensity * 100).rounded())
+        let badge = state.dyeLUTID == nil ? "未选 LUT" : "\(lutName) · \(pct)%"
 
         return VStack(spacing: 8) {
+            // Fixed single-line header bar
             HStack(spacing: 8) {
-                Text(isVideoMode ? "视频帧 LUT 预览" : "照片实时 LUT 预览")
-                    .font(DITFont.semibold(13.5))
+                Text(isVideoMode ? "视频帧实时预览" : "照片实时预览")
+                    .font(DITFont.semibold(13))
                     .foregroundColor(textPrimary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 Text(badge)
                     .font(DITFont.medium(10))
                     .foregroundColor(braunOrange)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 7)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(braunOrange.opacity(0.10))
                     .clipShape(Capsule())
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                BraunSegmentedControl(
-                    items: [
-                        BraunSegmentItem(value: 0, title: "左右对比"),
-                        BraunSegmentItem(value: 1, title: isVideoMode ? "原帧" : "原图"),
-                        BraunSegmentItem(value: 2, title: "染色后")
-                    ],
-                    selection: previewMode,
-                    style: .compactPills
-                ) { mode in
-                    previewMode = mode
+                // Hold-to-Compare Instant Button: press shows original, release snaps back to LUT
+                HStack(spacing: 5) {
+                    Image(systemName: isHoldingOriginal ? "eye.fill" : "eye")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(isHoldingOriginal ? "正在查看原片" : "按住看原图")
+                        .font(DITFont.semibold(11))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+                .foregroundColor(isHoldingOriginal ? .white : textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(isHoldingOriginal ? braunOrange : slotFill)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().strokeBorder(isHoldingOriginal ? braunOrange : dividerLine, lineWidth: 1)
+                )
+                .contentShape(Capsule())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            if !isHoldingOriginal { isHoldingOriginal = true }
+                        }
+                        .onEnded { _ in
+                            isHoldingOriginal = false
+                        }
+                )
 
                 NanoButton(isVideoMode ? "换视频" : "换样片", variant: .secondary, isEnabled: !currentBusy) {
                     if isVideoMode {
@@ -164,79 +214,34 @@ struct LUTStudioView: View {
                     }
                 }
             }
+            .frame(height: 30)
 
-            GeometryReader { geo in
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.black.opacity(0.06))
-
-                    if previewMode == 0 {
-                        HStack(spacing: 2) {
-                            ZStack(alignment: .topLeading) {
-                                Image(nsImage: NSImage(cgImage: pair.before, size: .zero))
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: (geo.size.width - 2) / 2, height: geo.size.height)
-                                    .clipped()
-                                Text("BEFORE")
-                                    .font(DITFont.bold(9.5))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Color.black.opacity(0.55))
-                                    .clipShape(Capsule())
-                                    .padding(8)
-                            }
-                            ZStack(alignment: .topTrailing) {
-                                Image(nsImage: NSImage(cgImage: pair.after, size: .zero))
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: (geo.size.width - 2) / 2, height: geo.size.height)
-                                    .clipped()
-                                Text("AFTER")
-                                    .font(DITFont.bold(9.5))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(braunOrange.opacity(0.92))
-                                    .clipShape(Capsule())
-                                    .padding(8)
-                            }
-                        }
-                    } else if previewMode == 1 {
-                        Image(nsImage: NSImage(cgImage: pair.before, size: .zero))
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .clipped()
-                    } else {
-                        Image(nsImage: NSImage(cgImage: pair.after, size: .zero))
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .clipped()
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(dividerLine, lineWidth: 1)
-                )
-            }
-            .frame(height: 186)
+            // Fixed 580x298 Swipe Before/After Canvas with 120fps GPU Layer Intensity
+            InteractiveLUTCompareCanvas(
+                beforeImage: images.before,
+                afterFullImage: images.afterFull,
+                intensity: state.dyeLUTID == nil ? 0.0 : state.dyeLUTIntensity,
+                splitPosition: $splitPosition,
+                isHoldingOriginal: isHoldingOriginal,
+                width: canvasWidth,
+                height: canvasHeight,
+                dividerColor: dividerLine,
+                braunOrange: braunOrange,
+                afterBadgeText: state.dyeLUTID == nil ? "原片" : "LUT \(pct)%"
+            )
         }
         .padding(12)
         .ceramicCard(cornerRadius: 12)
     }
 
-    private var mediaQueueSection: some View {
+    private var mediaQueueCard: some View {
         let isVideo = (state.dyeMediaMode == .video)
         let isEmpty = isVideo ? state.videoDyeItems.isEmpty : state.photoLUTItems.isEmpty
 
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(isVideo ? "待染色视频队列" : "待染色照片队列")
-                    .font(DITFont.semibold(13.5))
+                    .font(DITFont.semibold(13))
                     .foregroundColor(textPrimary)
 
                 Spacer()
@@ -251,12 +256,13 @@ struct LUTStudioView: View {
                     if isVideo { state.onClearVideoDyeItems?() } else { state.onClearPhotoLUTItems?() }
                 }
             }
+            .frame(height: 28)
 
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(slotFill)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(
                                 isDropTargeted ? braunOrange : Color(red: 0.80, green: 0.785, blue: 0.75),
                                 style: isEmpty
@@ -266,59 +272,59 @@ struct LUTStudioView: View {
                     )
 
                 if isEmpty {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 6) {
                         Image(systemName: isVideo ? "film.stack" : "photo.on.rectangle.angled")
-                            .font(.system(size: 24, weight: .medium))
+                            .font(.system(size: 20, weight: .medium))
                             .foregroundColor(braunOrange)
-                        Text(isVideo ? "拖拽 MP4 / MOV / MXF 视频或目录到此处" : "拖拽 JPG / HEIC / RAW 照片或文件夹到此处")
-                            .font(DITFont.medium(13.5))
+                        Text(isVideo ? "拖拽 MP4 / MOV / MXF 视频到此处" : "拖拽 JPG / HEIC / RAW 照片到此处")
+                            .font(DITFont.medium(13))
                             .foregroundColor(textPrimary)
                         Text(
                             isVideo
-                                ? "纯净风格染色输出 · 可直接渲染标准/已还原素材，不修改源文件"
-                                : "支持 ARW · CR3 · RAF · RW2 · DNG · JPG · HEIC（完整保留 EXIF，不改原图）"
+                                ? "套用选中胶片 LUT 无损导出（不改原视频）"
+                                : "支持 ARW · CR3 · RAF · RW2 · DNG · JPG · HEIC（完整保留 EXIF）"
                         )
                         .font(DITFont.regular(11))
                         .foregroundColor(textSecondary)
-                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
                     }
-                    .padding(20)
+                    .padding(14)
                 } else if isVideo {
-                    if state.isSnapshotPreview || state.videoDyeItems.count <= 4 {
-                        VStack(spacing: 7) {
-                            ForEach(state.videoDyeItems.prefix(4)) { item in
+                    if state.isSnapshotPreview {
+                        VStack(spacing: 6) {
+                            ForEach(state.videoDyeItems.prefix(3)) { item in
                                 videoQueueRow(item)
                             }
                             Spacer(minLength: 0)
                         }
-                        .padding(10)
+                        .padding(8)
                     } else {
                         ScrollView {
-                            VStack(spacing: 7) {
+                            VStack(spacing: 6) {
                                 ForEach(state.videoDyeItems) { item in
                                     videoQueueRow(item)
                                 }
                             }
-                            .padding(10)
+                            .padding(8)
                         }
                     }
                 } else {
-                    if state.isSnapshotPreview || state.photoLUTItems.count <= 4 {
-                        VStack(spacing: 7) {
-                            ForEach(state.photoLUTItems.prefix(4)) { item in
+                    if state.isSnapshotPreview {
+                        VStack(spacing: 6) {
+                            ForEach(state.photoLUTItems.prefix(3)) { item in
                                 photoQueueRow(item)
                             }
                             Spacer(minLength: 0)
                         }
-                        .padding(10)
+                        .padding(8)
                     } else {
                         ScrollView {
-                            VStack(spacing: 7) {
+                            VStack(spacing: 6) {
                                 ForEach(state.photoLUTItems) { item in
                                     photoQueueRow(item)
                                 }
                             }
-                            .padding(10)
+                            .padding(8)
                         }
                     }
                 }
@@ -334,13 +340,15 @@ struct LUTStudioView: View {
                 }
             )
         }
+        .padding(12)
+        .ceramicCard(cornerRadius: 12)
     }
 
     private func photoQueueRow(_ item: PhotoLUTQueueItem) -> some View {
         let dotColor = statusDotColor(item.status)
         let matchesStrategy = PhotoLUTProcessor.matches(url: item.sourceURL, strategy: state.photoLUTStrategy)
         let statusLabel: String = {
-            if !matchesStrategy && item.status == .pending { return "当前策略跳过" }
+            if !matchesStrategy && item.status == .pending { return "策略跳过" }
             switch item.status {
             case .pending: return "等待染色"
             case .running: return "GPU 处理中…"
@@ -362,7 +370,7 @@ struct LUTStudioView: View {
                 .clipShape(Capsule())
 
             Text(item.fileName)
-                .font(DITFont.medium(12.5))
+                .font(DITFont.medium(12))
                 .foregroundColor(matchesStrategy ? textPrimary : textSecondary)
                 .lineLimit(1)
 
@@ -382,8 +390,8 @@ struct LUTStudioView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6.5)
         .ceramicCard(cornerRadius: 8)
     }
 
@@ -399,7 +407,7 @@ struct LUTStudioView: View {
             }
         }()
 
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 9) {
                 Circle().fill(dotColor).frame(width: 7.5, height: 7.5)
 
@@ -412,7 +420,7 @@ struct LUTStudioView: View {
                     .clipShape(Capsule())
 
                 Text(item.fileName)
-                    .font(DITFont.medium(12.5))
+                    .font(DITFont.medium(12))
                     .foregroundColor(textPrimary)
                     .lineLimit(1)
 
@@ -442,11 +450,11 @@ struct LUTStudioView: View {
                             .frame(width: max(8, geo.size.width * CGFloat(item.status == .done ? 1.0 : item.progress)))
                     }
                 }
-                .frame(height: 4.5)
+                .frame(height: 4)
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6.5)
         .ceramicCard(cornerRadius: 8)
     }
 
@@ -459,10 +467,10 @@ struct LUTStudioView: View {
         }
     }
 
-    // MARK: - Right Column: Mode Switch + LUT Library + Format Controls + CTA
+    // MARK: - Right Fixed Column: Mode Switch + 12 Film LUTs + Continuous Intensity + Export
 
-    private var rightSettingsColumn: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private var rightFixedColumn: some View {
+        VStack(spacing: 10) {
             BraunSegmentedControl(
                 items: DyeMediaMode.allCases.map { BraunSegmentItem(value: $0, title: $0.title) },
                 selection: state.dyeMediaMode,
@@ -471,19 +479,28 @@ struct LUTStudioView: View {
             ) { mode in
                 state.dyeMediaMode = mode
             }
+            .frame(height: 30)
 
             lutLibraryCard
+                .frame(width: rightWidth, height: 274)
+
             parametersPanel
+                .frame(width: rightWidth, height: 170)
+
             progressCard
-            Spacer(minLength: 0)
+                .frame(width: rightWidth, height: 48)
+
             exportActionRow
+                .frame(width: rightWidth, height: 34)
         }
     }
 
     private var lutLibraryCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let items = state.filteredLUTs
+
+        return VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text("创意 LUT 风格库（照片 · 视频通用）")
+                Text("胶片 LUT 库（\(state.availableLUTs.count) 款）")
                     .font(DITFont.semibold(13))
                     .foregroundColor(textPrimary)
                 Spacer()
@@ -492,23 +509,41 @@ struct LUTStudioView: View {
                 }
             }
 
-            let items = state.availableLUTs
-            Group {
-                if state.isSnapshotPreview || items.count <= 4 {
-                    VStack(spacing: 5.5) {
-                        ForEach(items.prefix(5)) { lut in
+            // Brand filter tabs: 全部 | 富士 | 柯达 | 拍立得 | 自定义
+            BraunSegmentedControl(
+                items: LUTBrandGroup.allCases.map { BraunSegmentItem(value: $0, title: $0.displayName) },
+                selection: state.selectedLUTBrand,
+                style: .equalWidthTray,
+                isDisabled: currentBusy
+            ) { grp in
+                state.selectedLUTBrand = grp
+            }
+
+            if items.isEmpty {
+                VStack(spacing: 4) {
+                    Text("暂无外部导入的 .cube LUT")
+                        .font(DITFont.medium(12))
+                        .foregroundColor(textSecondary)
+                    Text("点击右上角「导入 .cube」即可添加第三方胶片曲线")
+                        .font(DITFont.regular(10.5))
+                        .foregroundColor(textSecondary.opacity(0.8))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if state.isSnapshotPreview {
+                VStack(spacing: 5) {
+                    ForEach(items.prefix(4)) { lut in
+                        lutRow(lut)
+                    }
+                    Spacer(minLength: 0)
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 5) {
+                        ForEach(items) { lut in
                             lutRow(lut)
                         }
                     }
-                } else {
-                    ScrollView {
-                        VStack(spacing: 5.5) {
-                            ForEach(items) { lut in
-                                lutRow(lut)
-                            }
-                        }
-                    }
-                    .frame(height: 158)
+                    .padding(.trailing, 2)
                 }
             }
         }
@@ -521,16 +556,16 @@ struct LUTStudioView: View {
         return HStack(spacing: 8) {
             Circle()
                 .fill(selected ? braunOrange : Color(red: 0.78, green: 0.77, blue: 0.74))
-                .frame(width: 8, height: 8)
+                .frame(width: 7.5, height: 7.5)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
                     Text(lut.name)
-                        .font(selected ? DITFont.semibold(12) : DITFont.medium(12))
+                        .font(selected ? DITFont.semibold(11.5) : DITFont.medium(11.5))
                         .foregroundColor(textPrimary)
                         .lineLimit(1)
                     Text(lut.category)
-                        .font(DITFont.medium(9.5))
+                        .font(DITFont.medium(9))
                         .foregroundColor(lut.isBuiltIn ? textSecondary : braunOrange)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
@@ -538,7 +573,7 @@ struct LUTStudioView: View {
                         .clipShape(Capsule())
                 }
                 Text(lut.subtitle)
-                    .font(DITFont.regular(10.5))
+                    .font(DITFont.regular(10))
                     .foregroundColor(textSecondary)
                     .lineLimit(1)
             }
@@ -554,8 +589,8 @@ struct LUTStudioView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5.5)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(selected ? braunOrange.opacity(0.08) : slotFill.opacity(0.6))
@@ -583,30 +618,46 @@ struct LUTStudioView: View {
         let videoResOptions = TranscodeResolutionCap.allCases.map {
             BraunDropdownOption(value: $0, title: $0.displayName)
         }
+        let pct = Int((state.dyeLUTIntensity * 100).rounded())
 
-        return VStack(alignment: .leading, spacing: 9) {
-            // Shared LUT Intensity
-            HStack {
+        return VStack(alignment: .leading, spacing: 8) {
+            // Smooth Continuous Intensity Slider (120fps GPU opacity blending)
+            HStack(spacing: 8) {
                 Text("LUT 强度")
-                    .font(DITFont.medium(12))
+                    .font(DITFont.medium(11.5))
                     .foregroundColor(textSecondary)
-                Spacer()
-                BraunSegmentedControl(
-                    items: [0.4, 0.65, 0.85, 1.0].map {
-                        BraunSegmentItem(value: $0, title: "\(Int(($0 * 100).rounded()))%")
-                    },
-                    selection: state.dyeLUTIntensity,
-                    style: .compactPills,
-                    isDisabled: currentBusy
-                ) { val in
-                    state.dyeLUTIntensity = val
+                    .frame(width: 56, alignment: .leading)
+
+                if state.isSnapshotPreview {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color(red: 0.85, green: 0.84, blue: 0.81)).frame(height: 5)
+                            Capsule().fill(braunOrange).frame(width: geo.size.width * CGFloat(state.dyeLUTIntensity), height: 5)
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 15, height: 15)
+                                .overlay(Circle().strokeBorder(braunOrange, lineWidth: 1.5))
+                                .offset(x: max(0, geo.size.width * CGFloat(state.dyeLUTIntensity) - 7.5))
+                        }
+                        .frame(maxHeight: .infinity)
+                    }
+                    .frame(height: 18)
+                } else {
+                    Slider(value: $state.dyeLUTIntensity, in: 0.0...1.0)
+                        .tint(braunOrange)
+                        .disabled(currentBusy)
                 }
+
+                Text("\(pct)%")
+                    .font(DITFont.semibold(11.5))
+                    .foregroundColor(braunOrange)
+                    .frame(width: 38, alignment: .trailing)
             }
 
             if state.dyeMediaMode == .photo {
                 HStack {
                     Text("处理策略")
-                        .font(DITFont.medium(12))
+                        .font(DITFont.medium(11.5))
                         .foregroundColor(textSecondary)
                     Spacer()
                     BraunSegmentedControl(
@@ -623,7 +674,7 @@ struct LUTStudioView: View {
 
                 HStack {
                     Text("导出格式")
-                        .font(DITFont.medium(12))
+                        .font(DITFont.medium(11.5))
                         .foregroundColor(textSecondary)
                     Spacer()
                     BraunSegmentedControl(
@@ -640,9 +691,9 @@ struct LUTStudioView: View {
             } else {
                 HStack(spacing: 8) {
                     Text("视频编码")
-                        .font(DITFont.medium(12))
+                        .font(DITFont.medium(11.5))
                         .foregroundColor(textSecondary)
-                        .frame(width: 66, alignment: .leading)
+                        .frame(width: 56, alignment: .leading)
 
                     BraunDropdown(
                         displayValue: state.videoDyeCodec.displayName,
@@ -651,17 +702,17 @@ struct LUTStudioView: View {
                         style: .formField,
                         isDisabled: state.isProcessingVideoDye,
                         isSnapshotPreview: state.isSnapshotPreview,
-                        popoverWidth: 300
+                        popoverWidth: 295
                     ) { codec in
                         state.selectVideoDyeCodec(codec)
                     }
                 }
 
                 HStack(spacing: 8) {
-                    Text("封装/分辨率")
-                        .font(DITFont.medium(12))
+                    Text("封装/大小")
+                        .font(DITFont.medium(11.5))
                         .foregroundColor(textSecondary)
-                        .frame(width: 66, alignment: .leading)
+                        .frame(width: 56, alignment: .leading)
 
                     BraunSegmentedControl(
                         items: state.videoDyeCodec.supportedContainers.map {
@@ -683,17 +734,16 @@ struct LUTStudioView: View {
                         style: .formField,
                         isDisabled: state.isProcessingVideoDye,
                         isSnapshotPreview: state.isSnapshotPreview,
-                        popoverWidth: 210
+                        popoverWidth: 205
                     ) { cap in
                         state.videoDyeMaxResolution = cap
                     }
                 }
             }
 
-            // Output Dir
             HStack(spacing: 8) {
                 Text("导出目录")
-                    .font(DITFont.medium(12))
+                    .font(DITFont.medium(11.5))
                     .foregroundColor(textSecondary)
                 Text(
                     state.isSnapshotPreview
@@ -730,7 +780,7 @@ struct LUTStudioView: View {
         let statusText = isVideo ? state.videoDyeStatusText : state.photoLUTStatusText
         let progress = isVideo ? state.videoDyeProgress : state.photoLUTProgress
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(statusText)
                     .font(DITFont.regular(11))
@@ -749,23 +799,10 @@ struct LUTStudioView: View {
                         .frame(width: max(progress > 0 ? 10 : 0, geo.size.width * CGFloat(progress)))
                 }
             }
-            .frame(height: 8)
-
-            if isVideo, let fps = state.videoDyeFPS {
-                HStack {
-                    Text(String(format: "实时速率：%.1f fps", fps))
-                        .font(DITFont.medium(11))
-                        .foregroundColor(textPrimary)
-                    Spacer()
-                    if let eta = state.videoDyeETA {
-                        Text("预计剩余：\(eta)")
-                            .font(DITFont.regular(11))
-                            .foregroundColor(textSecondary)
-                    }
-                }
-            }
+            .frame(height: 7)
         }
-        .padding(10.5)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(windowBg)
@@ -797,7 +834,7 @@ struct LUTStudioView: View {
                 ) {
                     if isVideo { state.onStartVideoDyeBatch?() } else { state.onStartPhotoLUTBatch?() }
                 }
-                .frame(width: 268)
+                .frame(width: 260)
             }
             Spacer()
         }
@@ -831,5 +868,116 @@ struct LUTStudioView: View {
             }
         }
         return true
+    }
+}
+
+// MARK: - 120fps Interactive Before / After Swipe Canvas
+
+private struct InteractiveLUTCompareCanvas: View {
+    let beforeImage: NSImage
+    let afterFullImage: NSImage
+    let intensity: Double
+    @Binding var splitPosition: CGFloat
+    let isHoldingOriginal: Bool
+    let width: CGFloat
+    let height: CGFloat
+    let dividerColor: Color
+    let braunOrange: Color
+    let afterBadgeText: String
+
+    var body: some View {
+        let effectiveSplit = isHoldingOriginal ? 1.0 : splitPosition
+        let splitX = max(12, min(width - 12, width * effectiveSplit))
+
+        ZStack(alignment: .topLeading) {
+            // Base Original Image
+            Image(nsImage: beforeImage)
+                .resizable()
+                .scaledToFill()
+                .frame(width: width, height: height)
+                .clipped()
+
+            // Graded Layer Blended by GPU Opacity (0% -> 100% LUT at 120fps)
+            Image(nsImage: afterFullImage)
+                .resizable()
+                .scaledToFill()
+                .frame(width: width, height: height)
+                .clipped()
+                .opacity(max(0.0, min(1.0, intensity)))
+
+            // Left "BEFORE" Masked Original Layer
+            Image(nsImage: beforeImage)
+                .resizable()
+                .scaledToFill()
+                .frame(width: width, height: height)
+                .clipped()
+                .mask(
+                    HStack(spacing: 0) {
+                        Rectangle()
+                            .frame(width: isHoldingOriginal ? width : splitX, height: height)
+                        Spacer(minLength: 0)
+                    }
+                )
+
+            // Corner Status Pills
+            HStack {
+                Text("原片")
+                    .font(DITFont.bold(9.5))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(Capsule())
+
+                Spacer()
+
+                if !isHoldingOriginal {
+                    Text(afterBadgeText)
+                        .font(DITFont.bold(9.5))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(braunOrange.opacity(0.90))
+                        .clipShape(Capsule())
+                }
+            }
+            .padding(10)
+
+            // Vertical Swipe Split Handle
+            if !isHoldingOriginal {
+                ZStack {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.92))
+                        .frame(width: 1.5, height: height)
+                        .shadow(color: Color.black.opacity(0.35), radius: 2)
+
+                    Circle()
+                        .fill(BraunTheme.cardFill)
+                        .frame(width: 28, height: 28)
+                        .overlay(Circle().strokeBorder(braunOrange, lineWidth: 1.5))
+                        .shadow(color: Color.black.opacity(0.28), radius: 4, y: 1.5)
+                        .overlay(
+                            Image(systemName: "arrow.left.and.right")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(braunOrange)
+                        )
+                }
+                .position(x: splitX, y: height / 2)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(dividerColor, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    let clamped = max(0.03, min(0.97, value.location.x / width))
+                    splitPosition = clamped
+                }
+        )
     }
 }

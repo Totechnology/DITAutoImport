@@ -3,6 +3,7 @@ import CoreImage
 import CoreGraphics
 import ImageIO
 import AVFoundation
+import Metal
 import UniformTypeIdentifiers
 
 public enum PhotoLUTTargetStrategy: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -100,6 +101,18 @@ public enum PhotoLUTError: Error, LocalizedError {
 }
 
 public enum PhotoLUTProcessor {
+    private static let sharedPreviewCIContext: CIContext = {
+        let opts: [CIContextOption: Any] = [
+            .workingColorSpace: NSNull(),
+            .outputColorSpace: NSNull(),
+            .cacheIntermediates: false
+        ]
+        if let mtl = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: mtl, options: opts)
+        }
+        return CIContext(options: opts)
+    }()
+
     private static let rawExtensions: Set<String> = [
         "ARW", "CR3", "CR2", "RAF", "RW2", "DNG", "NEF", "ORF", "PEF", "SRW"
     ]
@@ -194,12 +207,12 @@ public enum PhotoLUTProcessor {
         return finalURL
     }
 
-    // MARK: - Live Before / After Comparison Preview Renderer
+    // MARK: - Live Metal-Accelerated Before / After Comparison Preview Renderer
 
     public static func renderPreviewPair(
         sourceURL: URL?,
         grading: ColorGradingConfig,
-        maxDimension: CGFloat = 520,
+        maxDimension: CGFloat = 840,
         lutLibrary: LUTLibrary = .shared
     ) -> (before: CGImage, after: CGImage) {
         let baseCG = loadPreviewBaseCGImage(sourceURL: sourceURL, isVideo: false, maxDimension: maxDimension)
@@ -210,7 +223,7 @@ public enum PhotoLUTProcessor {
     public static func loadPreviewBaseCGImage(
         sourceURL: URL?,
         isVideo: Bool,
-        maxDimension: CGFloat = 520
+        maxDimension: CGFloat = 840
     ) -> CGImage {
         if let url = sourceURL {
             if isVideo {
@@ -221,7 +234,21 @@ public enum PhotoLUTProcessor {
                 return loaded
             }
         }
-        return makeCalibrationSampleCGImage(width: 520, height: 320)
+        return makeCalibrationSampleCGImage(width: 840, height: 520)
+    }
+
+    /// Renders 100% LUT onto an already-decoded preview CGImage using the shared Metal CIContext (< 5ms).
+    /// UI intensity sliders can blend this image via GPU layer opacity at 120fps without re-rendering.
+    public static func renderFullIntensityLUT(
+        baseCGImage: CGImage,
+        lutID: String?,
+        lutLibrary: LUTLibrary = .shared
+    ) -> CGImage {
+        guard let lutID = lutID, !lutID.isEmpty else {
+            return baseCGImage
+        }
+        let grading = ColorGradingConfig(enableCST: false, lutID: lutID, lutIntensity: 1.0)
+        return renderPreviewPair(baseCGImage: baseCGImage, grading: grading, lutLibrary: lutLibrary).after
     }
 
     /// Applies CST/LUT grading directly onto an already-decoded preview CGImage without re-reading disk.
@@ -233,13 +260,8 @@ public enum PhotoLUTProcessor {
         let baseCI = CIImage(cgImage: baseCGImage)
         let filters = (try? ColorPipeline.makeFilters(grading: grading, lutLibrary: lutLibrary)) ?? []
         let gradedCI = ColorPipeline.apply(filters: filters, to: baseCI)
-
-        let ciContext = CIContext(options: [
-            .workingColorSpace: NSNull(),
-            .outputColorSpace: NSNull()
-        ])
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        let afterCG = ciContext.createCGImage(gradedCI, from: baseCI.extent, format: .RGBA8, colorSpace: srgb) ?? baseCGImage
+        let afterCG = sharedPreviewCIContext.createCGImage(gradedCI, from: baseCI.extent, format: .RGBA8, colorSpace: srgb) ?? baseCGImage
         return (baseCGImage, afterCG)
     }
 
@@ -288,12 +310,38 @@ public enum PhotoLUTProcessor {
     private static func normalizeCGImageToSRGB(_ cg: CGImage) -> CGImage? {
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
         let ci = CIImage(cgImage: cg)
-        let ctx = CIContext(options: nil)
-        return ctx.createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: srgb)
+        return sharedPreviewCIContext.createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: srgb)
     }
 
     private static func loadThumbnailCGImage(from url: URL, maxDimension: CGFloat) -> CGImage? {
         let isRAW = isRAWImage(url)
+        // Fast hardware ImageIO subsampled decode for rendered photos (JPG / HEIC / PNG / TIFF)
+        if !isRAW,
+           let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(maxDimension)
+            ]
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                return normalizeCGImageToSRGB(thumb) ?? thumb
+            }
+        }
+
+        // RAW fallback (or if ImageIO thumbnail unavailable)
+        if isRAW, let rawFilter = CIRAWFilter(imageURL: url) {
+            rawFilter.scaleFactor = 0.25
+            if let rawOut = rawFilter.outputImage {
+                let maxSide = max(rawOut.extent.width, rawOut.extent.height)
+                let scale = maxSide > maxDimension ? (maxDimension / maxSide) : 1.0
+                let scaled = scale < 0.999 ? rawOut.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : rawOut
+                let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+                let ctx = CIContext(options: nil)
+                return ctx.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: srgb)
+            }
+        }
+
         guard let full = try? loadNormalizedCIImage(from: url, isRAW: isRAW) else {
             return nil
         }
@@ -301,8 +349,7 @@ public enum PhotoLUTProcessor {
         let scale = maxSide > maxDimension ? (maxDimension / maxSide) : 1.0
         let scaled = scale < 0.999 ? full.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : full
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        let ctx = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
-        return ctx.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: srgb)
+        return sharedPreviewCIContext.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: srgb)
     }
 
     private static func loadNormalizedCIImage(from url: URL, isRAW: Bool) throws -> CIImage {

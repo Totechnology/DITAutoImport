@@ -322,6 +322,22 @@ public struct FolderPlan: Codable, Sendable {
     public var partialName: String { "\(finalName).partial" }
 }
 
+public enum VideoImportExportMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case originalOnly = "original_only"
+    case rec709Only = "rec709_only"
+    case both = "both"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .originalOnly: return "仅导出原片（默认）"
+        case .rec709Only: return "仅导出还原 Rec.709"
+        case .both: return "原片与 Rec.709 两者都出"
+        }
+    }
+}
+
 public struct PlannedFile: Codable, Sendable {
     public let source: SourceFile
     public let destRelPath: String // Relative to folder root (currently fileName)

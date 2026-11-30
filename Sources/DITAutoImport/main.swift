@@ -5,7 +5,21 @@ import DITCore
 
 @MainActor
 func renderSnapshot(_ state: AppState, to filePath: String) -> Bool {
-    let view = MainWindowView(state: state).frame(width: 1080, height: 690)
+    let view = MainWindowView(state: state).frame(width: 1140, height: 720)
+    let renderer = ImageRenderer(content: view)
+    renderer.scale = 2.0
+    guard let cg = renderer.cgImage,
+          let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
+        return false
+    }
+    try? png.write(to: URL(fileURLWithPath: filePath))
+    print("PREVIEW \(cg.width)x\(cg.height) -> \(filePath)")
+    return true
+}
+
+@MainActor
+func renderModalSnapshot(_ state: AppState, to filePath: String) -> Bool {
+    let view = ImportVideoModeSheet(state: state)
     let renderer = ImageRenderer(content: view)
     renderer.scale = 2.0
     guard let cg = renderer.cgImage,
@@ -133,23 +147,20 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             state.noteText = "阳朔"
             state.recognizedScans = [pocketScan]
             state.selectedScanPaths = ["/Volumes/POCKET4"]
-            state.autoTranscodeOnImport = true
-            state.importTranscodeCodec = .prores422HQ
-            state.importVideoColorOverride = nil
             state.resumableJobs = resumableSample
             state.history = historySample
             if !renderSnapshot(state, to: target) { ok = false }
         } else {
-            // 1. Disconnected Product Carousel + Persistent Resumable Job + Inline Disabled Reason Hint
+            // 1. Disconnected Product Carousel + Top Centered Brand Header + Calligraphic Title
             let s1 = AppState()
             s1.isSnapshotPreview = true
             s1.destURL = previewDestURL
             s1.activeTab = .ditImport
             s1.resumableJobs = resumableSample
             s1.history = []
-            if !renderSnapshot(s1, to: "\(target)/v14_tab1_disconnected.png") { ok = false }
+            if !renderSnapshot(s1, to: "\(target)/v15_tab1_disconnected.png") { ok = false }
 
-            // 2. Single Pocket 4 Connected + Auto Rec.709 Video Restoration (Zero Photo LUT / CST clutter)
+            // 2. Single Pocket 4 Connected + Simplified Video Hint + "导入" CTA
             let s2 = AppState()
             s2.isSnapshotPreview = true
             s2.destURL = previewDestURL
@@ -157,15 +168,23 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s2.noteText = "阳朔"
             s2.recognizedScans = [pocketScan]
             s2.selectedScanPaths = ["/Volumes/POCKET4"]
-            s2.autoTranscodeOnImport = true
-            s2.importTranscodeCodec = .prores422
-            s2.importVideoColorOverride = nil
             s2.resumableJobs = resumableSample
             s2.history = historySample
-            s2.statusMessage = "Pocket 4 已接入 · 检测到视频自动匹配 D-Log M → Rec.709"
-            if !renderSnapshot(s2, to: "\(target)/v14_tab1_connected_709.png") { ok = false }
+            s2.statusMessage = "已就绪：点击「导入」可选择原片、仅 -709- 或两者都出"
+            if !renderSnapshot(s2, to: "\(target)/v15_tab1_connected.png") { ok = false }
 
-            // 3. Multiple Connected Devices + Multi-Card Independent Auto Color Match
+            // 2b. Import Mode Confirmation Sheet showing `-709-` folder preview
+            let s2Modal = AppState()
+            s2Modal.isSnapshotPreview = true
+            s2Modal.destURL = previewDestURL
+            s2Modal.noteText = "阳朔"
+            s2Modal.recognizedScans = [canonScan]
+            s2Modal.selectedScanPaths = ["/Volumes/CANON_DC"]
+            s2Modal.importVideoExportMode = .both
+            s2Modal.importTranscodeCodec = .prores422
+            if !renderModalSnapshot(s2Modal, to: "\(target)/v15_tab1_import_modal.png") { ok = false }
+
+            // 3. Multiple Connected Devices during Verification + 709 Restoration
             let s3 = AppState()
             s3.isSnapshotPreview = true
             s3.destURL = previewDestURL
@@ -173,20 +192,20 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s3.noteText = "阳朔"
             s3.recognizedScans = [canonScan, pocketScan]
             s3.selectedScanPaths = ["/Volumes/CANON_DC", "/Volumes/POCKET4"]
-            s3.autoTranscodeOnImport = true
-            s3.importTranscodeCodec = .prores422HQ
-            s3.importVideoColorOverride = nil
             s3.isJobRunning = true
-            s3.currentStage = .verifying
+            s3.isRestoringVideosOnImport = true
+            s3.importRestoreProgress = 0.64
+            s3.currentStage = .committing
             s3.copiedCount = 6
             s3.totalFiles = 6
-            s3.verifiedCount = 4
+            s3.verifiedCount = 6
+            s3.liveCompleted = 1
             s3.liveTotal = 1
-            s3.statusMessage = "MD5 校验中：4/6"
+            s3.statusMessage = "输出 -709- [2/3] MVI_0002.MP4 (C-Log3→709)"
             s3.history = historySample
-            if !renderSnapshot(s3, to: "\(target)/v14_tab1_multidevice.png") { ok = false }
+            if !renderSnapshot(s3, to: "\(target)/v15_tab1_multidevice.png") { ok = false }
 
-            // 4. Tab 2 Technical Transcode & CST Restoration (Zero LUT clutter, Unified Braun Controls)
+            // 4. Tab 2 Technical Transcode & CST Restoration
             let s4 = AppState()
             s4.isSnapshotPreview = true
             s4.activeTab = .transcode
@@ -209,14 +228,15 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s4.transcodeOverallText = "[1/3] 正在转码 C0001.MP4 (ProRes 422 HQ · S-Log3.Cine→Log3G10)..."
             s4.transcodeFPS = 96.4
             s4.transcodeETA = "00m18s"
-            if !renderSnapshot(s4, to: "\(target)/v14_tab2_restore_cst.png") { ok = false }
+            if !renderSnapshot(s4, to: "\(target)/v15_tab2_restore_cst.png") { ok = false }
 
-            // 5. Tab 3 Creative LUT Studio - Photo Dyeing Mode
+            // 5. Tab 3 LUT Studio (Fixed Canvas + Swipe Slider + Fuji Classic Neg + 12 Film LUTs)
             let s5 = AppState()
             s5.isSnapshotPreview = true
             s5.activeTab = .lutStudio
             s5.dyeMediaMode = .photo
-            s5.dyeLUTID = LUTLibrary.defaultBuiltInID
+            s5.selectedLUTBrand = .fujifilm
+            s5.dyeLUTID = "builtin_fuji_classic_neg"
             s5.dyeLUTIntensity = 0.85
             s5.photoLUTStrategy = .bothJPGAndRAW
             s5.photoLUTItems = [
@@ -226,16 +246,17 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             ]
             s5.isProcessingPhotos = true
             s5.photoLUTProgress = 0.50
-            s5.photoLUTStatusText = "[2/3] 正在解 RAW 并套用 Kodak 2383 暖调胶片 (85%)..."
-            if !renderSnapshot(s5, to: "\(target)/v14_tab3_photo_dye.png") { ok = false }
+            s5.photoLUTStatusText = "[2/3] 正在套用 Fuji Classic Neg (85%)..."
+            if !renderSnapshot(s5, to: "\(target)/v15_tab3_lut_photo.png") { ok = false }
 
-            // 6. Tab 3 Creative LUT Studio - Video Dyeing Mode
+            // 6. Tab 3 LUT Studio (Video Dyeing + Kodak Portra 400)
             let s6 = AppState()
             s6.isSnapshotPreview = true
             s6.activeTab = .lutStudio
             s6.dyeMediaMode = .video
-            s6.dyeLUTID = "builtin_teal_orange"
-            s6.dyeLUTIntensity = 0.85
+            s6.selectedLUTBrand = .kodak
+            s6.dyeLUTID = "builtin_kodak_portra_400"
+            s6.dyeLUTIntensity = 0.90
             s6.videoDyeCodec = .prores422HQ
             s6.videoDyeContainer = .mov
             s6.videoDyeItems = [
@@ -245,10 +266,8 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             ]
             s6.isProcessingVideoDye = true
             s6.videoDyeProgress = 0.48
-            s6.videoDyeStatusText = "[2/3] 正在染色 DJI_0008.MP4 (青橙电影感 85%)..."
-            s6.videoDyeFPS = 88.2
-            s6.videoDyeETA = "00m21s"
-            if !renderSnapshot(s6, to: "\(target)/v14_tab3_video_dye.png") { ok = false }
+            s6.videoDyeStatusText = "[2/3] 正在染色 DJI_0008.MP4 (Kodak Portra 400 · 90%)..."
+            if !renderSnapshot(s6, to: "\(target)/v15_tab3_lut_video.png") { ok = false }
         }
     }
 

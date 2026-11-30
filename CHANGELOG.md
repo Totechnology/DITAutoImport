@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.5.0] - 2026-11-30
+### Added
+- **Modal 3-Mode Import Decision & Dedicated `-709-` Sibling Folder**:
+  - Primary CTA renamed cleanly to **`导入`**; when cards contain regular videos, clicking `导入` opens a tactile confirmation modal offering: **1. `仅导出原片（默认）`**、**2. `仅导出还原 Rec.709`（跳过 Log 原片直出 `-709-`）**、**3. `原片与 Rec.709 两者都出`**.
+  - Restored videos export into standalone sibling folders `{Device}-{YYYYMMDD}-709-{Note}` using strict `.partial` staging, atomic commit, `-02` collision safety, and rollback script registration (`Rec709ImportExporter`).
+- **Top Centered Brand Header**: Centered the optical-lens AppIcon at the top of the window flanked by a Braun precision calibration UI module on the left and a calligraphic (`Snell Roundhand`) `DIT Auto Import` signature on the right.
+- **Redesigned Fixed-Canvas `LUT` Studio (`12` Built-in Film Simulations)**:
+  - Expanded built-in 33³ LUT library to **12** film stocks: **Fujifilm (6)** (`Classic Neg`, `Classic Chrome`, open-source `Eterna`, `Velvia 50`, `Pro 400H`, `ACROS 100`), **Kodak (4)** (`Portra 400`, `Kodak 2383`, `Gold 200`, `CineStill 800T`), and **Polaroid (2)** (`SX-70`, `Polaroid 600`), with brand filter pills and custom `.cube` support.
+  - Replaced tab-switched compare buttons with an interactive **real-time swipe split canvas**, an instant **「按住看原图」** hold-to-compare button, and a **locked fixed-geometry workstation** unaffected by window resizing.
+  - Added **120fps preview acceleration**: shared Metal `CIContext` + background LUT cube prewarming + hardware `ImageIO` thumbnail decoding + GPU layer opacity intensity blending.
+
 ## [1.4.0] - 2026-11-30
 ### Added
 - **Clean Separation of Color Restoration vs. Creative LUT Grading**:

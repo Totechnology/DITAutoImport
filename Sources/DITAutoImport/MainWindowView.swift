@@ -38,43 +38,55 @@ struct MainWindowView: View {
     private let alertRed = Color(red: 0.85, green: 0.22, blue: 0.16)
 
     var body: some View {
-        HStack(spacing: 0) {
-            leftNavigationRail
+        VStack(spacing: 0) {
+            topBrandHeader
 
             Rectangle()
                 .fill(dividerLine)
-                .frame(width: 1)
+                .frame(height: 1)
 
-            VStack(spacing: 0) {
-                headerBar
+            HStack(spacing: 0) {
+                leftNavigationRail
 
                 Rectangle()
                     .fill(dividerLine)
-                    .frame(height: 1)
+                    .frame(width: 1)
 
-                if let banner = state.bannerNotice {
-                    bannerBar(banner)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 10)
-                }
+                VStack(spacing: 0) {
+                    secondaryUtilityBar
 
-                switch state.activeTab {
-                case .ditImport:
-                    ditImportContent
-                case .transcode:
-                    TranscodeView(state: state)
-                case .lutStudio:
-                    LUTStudioView(state: state)
+                    Rectangle()
+                        .fill(dividerLine.opacity(0.65))
+                        .frame(height: 1)
+
+                    if let banner = state.bannerNotice {
+                        bannerBar(banner)
+                            .padding(.horizontal, 20)
+                            .padding(.top, 8)
+                    }
+
+                    switch state.activeTab {
+                    case .ditImport:
+                        ditImportContent
+                    case .transcode:
+                        TranscodeView(state: state)
+                    case .lutStudio:
+                        LUTStudioView(state: state)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(
+                    LinearGradient(colors: [windowTopBg, windowBotBg], startPoint: .top, endPoint: .bottom)
+                )
             }
-            .background(
-                LinearGradient(colors: [windowTopBg, windowBotBg], startPoint: .top, endPoint: .bottom)
-            )
         }
-        .frame(minWidth: 980, minHeight: 640)
+        .frame(minWidth: 1140, minHeight: 720)
         .preferredColorScheme(.light)
         .sheet(item: $state.renamingScan) { scan in
             RenameDeviceSheet(scan: scan, state: state)
+        }
+        .sheet(isPresented: $state.showImportModeSheet) {
+            ImportVideoModeSheet(state: state)
         }
         .onReceive(carouselTimer) { _ in
             if state.recognizedScans.isEmpty && state.activeTab == .ditImport {
@@ -85,48 +97,127 @@ struct MainWindowView: View {
         }
     }
 
-    // MARK: - Leftmost Tab Navigation Rail
+    // MARK: - Top Brand Header (Centered AppIcon + Left Braun Industrial UI + Right Calligraphic App Name)
 
-    private var leftNavigationRail: some View {
+    private var topBrandHeader: some View {
         let isConnected = !state.recognizedScans.isEmpty
         let linkColor: Color = {
             if !isConnected { return alertRed }
             return state.isJobRunning ? braunOrange : statusGreen
         }()
 
-        return VStack(spacing: 14) {
-            if let appImg = DITAssets.image(named: "app_icon") {
-                Image(nsImage: appImg)
-                    .resizable()
-                    .frame(width: 38, height: 38)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .shadow(color: Color.black.opacity(0.14), radius: 3, y: 1.5)
-                    .padding(.top, 14)
+        return ZStack {
+            // Left Braun Industrial Calibration UI + Right Calligraphic Brand Title
+            HStack(spacing: 0) {
+                // Left Wing: Braun Precision Industrial UI Motif
+                HStack(spacing: 12) {
+                    // Tactile Braun 3-dot optical calibration gauge
+                    HStack(spacing: 5) {
+                        Circle().fill(braunOrange).frame(width: 7, height: 7)
+                        Circle().fill(textPrimary.opacity(0.75)).frame(width: 7, height: 7)
+                        Circle().fill(statusGreen).frame(width: 7, height: 7)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .recessedSlot(cornerRadius: 8)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("BRAUN · PRECISION DIT")
+                            .font(DITFont.bold(10.5))
+                            .tracking(0.9)
+                            .foregroundColor(textPrimary)
+                        Text("SOURCE READ-ONLY ARCHIVE SYSTEM")
+                            .font(DITFont.regular(9))
+                            .tracking(0.6)
+                            .foregroundColor(textSecondary)
+                    }
+
+                    // Live Link Status Capsule
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(linkColor)
+                            .frame(width: 7, height: 7)
+                            .shadow(color: linkColor.opacity(0.45), radius: 3)
+                        Text(isConnected ? "已接入 \(state.recognizedScans.count) 台设备" : "待机 · 未连卡")
+                            .font(DITFont.medium(10.5))
+                            .foregroundColor(isConnected ? textPrimary : textSecondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(cardBg.opacity(0.9))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().strokeBorder(dividerLine, lineWidth: 1))
+                }
+
+                Spacer()
+
+                // Right Wing: Calligraphic App Name
+                HStack(spacing: 8) {
+                    Text("DIT Auto Import")
+                        .font(.custom("Snell Roundhand", size: 26).weight(.bold))
+                        .foregroundColor(textPrimary)
+                        .padding(.vertical, 2)
+                        .padding(.horizontal, 4)
+
+                    Circle()
+                        .fill(braunOrange)
+                        .frame(width: 6, height: 6)
+                        .offset(y: 4)
+                }
             }
+            .padding(.horizontal, 20)
 
-            Rectangle()
-                .fill(dividerLine)
-                .frame(width: 40, height: 1)
+            // Centered AppIcon in recessed ceramic bezel
+            if let appImg = DITAssets.image(named: "app_icon") {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(slotBg)
+                        .frame(width: 44, height: 44)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(dividerLine, lineWidth: 1)
+                        )
+                    Image(nsImage: appImg)
+                        .resizable()
+                        .frame(width: 36, height: 36)
+                        .clipShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                        .shadow(color: Color.black.opacity(0.16), radius: 3, y: 1.5)
+                }
+            }
+        }
+        .frame(height: 56)
+        .background(
+            LinearGradient(
+                colors: [cardBg, Color(red: 0.949, green: 0.943, blue: 0.927)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+    }
 
+    // MARK: - Leftmost Tab Navigation Rail
+
+    private var leftNavigationRail: some View {
+        VStack(spacing: 12) {
             VStack(spacing: 10) {
                 ForEach(AppTab.allCases) { tab in
                     navTabButton(tab)
                 }
             }
             .padding(.horizontal, 7)
+            .padding(.top, 16)
 
             Spacer()
 
-            VStack(spacing: 5) {
-                Circle()
-                    .fill(linkColor)
-                    .frame(width: 9, height: 9)
-                    .shadow(color: linkColor.opacity(0.45), radius: 4)
-                Text(isConnected ? "已接入 \(state.recognizedScans.count)" : "未连卡")
-                    .font(DITFont.medium(10))
-                    .foregroundColor(textSecondary)
+            VStack(spacing: 3) {
+                Text("v1.5")
+                    .font(DITFont.semibold(10))
+                    .foregroundColor(textSecondary.opacity(0.8))
+                Text("MD5+709")
+                    .font(DITFont.regular(9))
+                    .foregroundColor(textSecondary.opacity(0.65))
             }
-            .padding(.bottom, 16)
+            .padding(.bottom, 14)
         }
         .frame(width: 78)
         .frame(maxHeight: .infinity)
@@ -175,21 +266,22 @@ struct MainWindowView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Top Header
+    // MARK: - Secondary Utility Toolbar
 
-    private var headerBar: some View {
-        let titleText: String = {
+    private var secondaryUtilityBar: some View {
+        let subtitleText: String = {
             switch state.activeTab {
-            case .ditImport: return "DIT Auto Import"
-            case .transcode: return "转码与技术色彩还原 (ProRes · CST)"
-            case .lutStudio: return "风格染色工作台 · LUT 创意调色"
+            case .ditImport: return "源卡安全归档与实况合成 · 点击「导入」可选原片或标准 -709-"
+            case .transcode: return "Apple ProRes 全系 · 全厂商 Log 技术色彩空间还原 (CST)"
+            case .lutStudio: return "12 款胶片 LUT 与实时滑动预览 · 固定画布精密调色台"
             }
         }()
 
         return HStack(spacing: 12) {
-            Text(titleText)
-                .font(DITFont.medium(19.5))
-                .foregroundColor(textPrimary)
+            Text(subtitleText)
+                .font(DITFont.medium(12.5))
+                .foregroundColor(textSecondary)
+                .lineLimit(1)
 
             Spacer()
 
@@ -215,7 +307,7 @@ struct MainWindowView: View {
             }
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .padding(.vertical, 9)
     }
 
     private func bannerBar(_ text: String) -> some View {
@@ -268,8 +360,8 @@ struct MainWindowView: View {
             folderPreviewStrip
             destinationSection
 
-            if state.selectedVideoCount > 0 {
-                videoTranscodeOptionCard
+            if state.selectedRegularVideoCount > 0 {
+                videoDetectedHintStrip
             }
 
             Spacer(minLength: 0)
@@ -845,122 +937,28 @@ struct MainWindowView: View {
         return false
     }
 
-    // Inline Video Auto-Detection -> Standard Rec.709 Restoration Card (Unified Braun Controls)
-    private var videoTranscodeOptionCard: some View {
-        let importCodecOptions: [TranscodeCodecPreset] = [
-            .prores422, .prores422HQ, .prores422LT, .prores422Proxy, .prores4444,
-            .vtH265_10bit, .vtH264, .dnxhrHQX
-        ]
+    // Compact Video Auto-Detection Hint Strip (Decision Sheet pops up when user clicks "导入")
+    private var videoDetectedHintStrip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "film")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundColor(braunOrange)
 
-        let codecDropdownOptions = importCodecOptions.map {
-            BraunDropdownOption(value: $0, title: $0.displayName, badge: $0.defaultContainer.displayName)
-        }
+            Text("检测到 \(state.selectedRegularVideoCount) 个常规视频 · \(state.importDetectedColorSummary)")
+                .font(DITFont.medium(11.5))
+                .foregroundColor(textPrimary)
+                .lineLimit(1)
 
-        let autoTitle: String = {
-            let scans = state.selectedScans
-            if scans.count == 1, let first = scans.first {
-                return "自动识别（\(first.detectedVideoColorReason)）"
-            }
-            return "自动识别（按卡各自匹配）"
-        }()
+            Spacer()
 
-        var colorSections: [BraunDropdownSection<ColorSpaceProfile?>] = [
-            BraunDropdownSection(
-                id: "auto",
-                title: "智能检测（推荐）",
-                options: [
-                    BraunDropdownOption<ColorSpaceProfile?>(
-                        value: nil,
-                        title: autoTitle,
-                        subtitle: "多卡同步导入时分别应用各自色彩曲线",
-                        badge: "AUTO"
-                    )
-                ]
-            )
-        ]
-        for group in ColorSpaceVendorGroup.allCases {
-            let profiles = ColorSpaceProfile.profiles(in: group)
-            let opts = profiles.map { profile in
-                BraunDropdownOption<ColorSpaceProfile?>(
-                    value: profile,
-                    title: profile.displayName,
-                    badge: profile.shortBadge
-                )
-            }
-            colorSections.append(BraunDropdownSection(id: group.id, title: group.displayName, options: opts))
-        }
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "film")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(braunOrange)
-
-                Text("检测到 \(state.selectedVideoCount) 个视频 · 还原标准 Rec.709？")
-                    .font(DITFont.medium(12))
-                    .foregroundColor(textPrimary)
-                    .lineLimit(1)
-
-                Spacer()
-
-                BraunSegmentedControl(
-                    items: [
-                        BraunSegmentItem(value: false, title: "仅原片归档"),
-                        BraunSegmentItem(value: true, title: "还原 Rec.709")
-                    ],
-                    selection: state.autoTranscodeOnImport,
-                    style: .compactPills,
-                    isDisabled: state.isJobRunning
-                ) { enabled in
-                    state.autoTranscodeOnImport = enabled
-                }
-            }
-
-            if state.autoTranscodeOnImport {
-                HStack(spacing: 7) {
-                    BraunDropdown(
-                        displayValue: state.importDetectedColorSummary,
-                        selection: state.importVideoColorOverride,
-                        sections: colorSections,
-                        style: .compactPill(prefix: "源色彩", highlight: true),
-                        isDisabled: state.isJobRunning,
-                        isSnapshotPreview: state.isSnapshotPreview,
-                        popoverWidth: 315
-                    ) { chosen in
-                        state.importVideoColorOverride = chosen
-                    }
-
-                    BraunDropdown(
-                        displayValue: state.importTranscodeCodec.shortBadge,
-                        selection: state.importTranscodeCodec,
-                        options: codecDropdownOptions,
-                        style: .compactPill(prefix: "编码"),
-                        isDisabled: state.isJobRunning,
-                        isSnapshotPreview: state.isSnapshotPreview,
-                        popoverWidth: 300
-                    ) { codec in
-                        state.importTranscodeCodec = codec
-                    }
-
-                    Spacer()
-
-                    HStack(spacing: 4) {
-                        Circle().fill(statusGreen).frame(width: 5.5, height: 5.5)
-                        Text("→ Rec.709 · /transcoded")
-                            .font(DITFont.medium(10.5))
-                            .foregroundColor(textSecondary)
-                            .lineLimit(1)
-                    }
-                }
-            }
+            Text("点击「导入」可选原片 / 仅 -709- / 两者都出")
+                .font(DITFont.regular(11))
+                .foregroundColor(textSecondary)
+                .lineLimit(1)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8.5)
+        .padding(.vertical, 9)
         .ceramicCard(cornerRadius: 10)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(state.autoTranscodeOnImport ? braunOrange.opacity(0.45) : Color.clear, lineWidth: 1)
-        )
     }
 
     // MARK: - Right Column (Pipeline + Tasks + Bottom Centered Primary CTA)
@@ -979,15 +977,15 @@ struct MainWindowView: View {
                 Spacer()
                 NanoButton(
                     state.isJobRunning
-                        ? (state.isRestoringVideosOnImport ? "正在还原标准 Rec.709…" : "正在执行安全导入与校验…")
-                        : "开始安全导入",
+                        ? (state.isRestoringVideosOnImport ? "正在导出 -709- 目录…" : "正在导入与校验…")
+                        : "导入",
                     variant: .primary,
                     isEnabled: state.canStartImport,
                     fullWidth: true
                 ) {
-                    state.onStartImport?(state.selectedScans, state.sanitizedNote, state.destURL)
+                    state.requestImportAction()
                 }
-                .frame(width: 272)
+                .frame(width: 240)
                 Spacer()
             }
 
@@ -1351,6 +1349,243 @@ private struct RenameDeviceSheet: View {
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity)
             .recessedSlot(cornerRadius: 8, isSelected: active)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Video Import Mode Confirmation Modal (Original / -709- Only / Both)
+
+struct ImportVideoModeSheet: View {
+    @ObservedObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    private let windowBg = BraunTheme.windowBg
+    private let cardBg = BraunTheme.cardFill
+    private let dividerLine = BraunTheme.borderLight
+    private let textPrimary = BraunTheme.textPrimary
+    private let textSecondary = BraunTheme.textSecondary
+    private let braunOrange = BraunTheme.braunOrange
+    private let statusGreen = BraunTheme.statusGreen
+
+    var body: some View {
+        let importCodecOptions: [TranscodeCodecPreset] = [
+            .prores422, .prores422HQ, .prores422LT, .prores422Proxy, .prores4444,
+            .vtH265_10bit, .vtH264, .dnxhrHQX
+        ]
+        let codecDropdownOptions = importCodecOptions.map {
+            BraunDropdownOption(value: $0, title: $0.displayName, badge: $0.defaultContainer.displayName)
+        }
+
+        let autoTitle: String = {
+            let scans = state.selectedScans
+            if scans.count == 1, let first = scans.first {
+                return "自动识别（\(first.detectedVideoColorReason)）"
+            }
+            return "自动识别（按卡各自匹配）"
+        }()
+
+        var colorSections: [BraunDropdownSection<ColorSpaceProfile?>] = [
+            BraunDropdownSection(
+                id: "auto",
+                title: "智能检测（推荐）",
+                options: [
+                    BraunDropdownOption<ColorSpaceProfile?>(
+                        value: nil,
+                        title: autoTitle,
+                        subtitle: "多卡同步导入时分别应用各自色彩曲线",
+                        badge: "AUTO"
+                    )
+                ]
+            )
+        ]
+        for group in ColorSpaceVendorGroup.allCases {
+            let profiles = ColorSpaceProfile.profiles(in: group)
+            colorSections.append(
+                BraunDropdownSection(
+                    id: group.id,
+                    title: group.displayName,
+                    options: profiles.map {
+                        BraunDropdownOption<ColorSpaceProfile?>(value: $0, title: $0.displayName, badge: $0.shortBadge)
+                    }
+                )
+            )
+        }
+
+        let previewList = state.previewFolders(for: state.importVideoExportMode)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(braunOrange.opacity(0.12))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(braunOrange)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("检测到 \(state.selectedRegularVideoCount) 个常规视频 · 选择导出方式")
+                        .font(DITFont.bold(16))
+                        .foregroundColor(textPrimary)
+                    Text("默认导出相机原片 Log；也可直接还原为平级 `-709-` 文件夹或两者都出")
+                        .font(DITFont.regular(11.5))
+                        .foregroundColor(textSecondary)
+                }
+            }
+
+            VStack(spacing: 8) {
+                modeOptionCard(
+                    mode: .originalOnly,
+                    title: "仅导出原片（默认）",
+                    subtitle: "按原相机 Log 归档与 MD5 校验，保持最高原始画质（含 .XML/.LRF）",
+                    badge: "RAW LOG"
+                )
+                modeOptionCard(
+                    mode: .rec709Only,
+                    title: "仅导出还原 Rec.709",
+                    subtitle: "跳过原片 Log 拷贝，源卡只读直出至独立 `-709-` 目录（节省磁盘空间）",
+                    badge: "-709-"
+                )
+                modeOptionCard(
+                    mode: .both,
+                    title: "原片与 Rec.709 两者都出",
+                    subtitle: "安全归档原片后，额外输出平级 `-709-` 标准色彩目录（推荐后期剪辑）",
+                    badge: "BOTH"
+                )
+            }
+
+            if state.importVideoExportMode != .originalOnly {
+                HStack(spacing: 8) {
+                    BraunDropdown(
+                        displayValue: state.importDetectedColorSummary,
+                        selection: state.importVideoColorOverride,
+                        sections: colorSections,
+                        style: .compactPill(prefix: "源色彩", highlight: true),
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 315
+                    ) { chosen in
+                        state.importVideoColorOverride = chosen
+                    }
+
+                    BraunDropdown(
+                        displayValue: state.importTranscodeCodec.shortBadge,
+                        selection: state.importTranscodeCodec,
+                        options: codecDropdownOptions,
+                        style: .compactPill(prefix: "编码"),
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 300
+                    ) { codec in
+                        state.importTranscodeCodec = codec
+                    }
+
+                    Spacer()
+                }
+                .padding(10)
+                .recessedSlot(cornerRadius: 9)
+            }
+
+            // Live folder preview matching chosen export mode
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Circle().fill(statusGreen).frame(width: 6, height: 6)
+                    Text("将创建目标文件夹预览：")
+                        .font(DITFont.medium(11))
+                        .foregroundColor(textSecondary)
+                }
+                HStack(spacing: 6) {
+                    ForEach(previewList.prefix(3), id: \.self) { folderName in
+                        Text(folderName)
+                            .font(DITFont.medium(11))
+                            .foregroundColor(folderName.contains("-709-") ? braunOrange : textPrimary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(cardBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(folderName.contains("-709-") ? braunOrange.opacity(0.45) : dividerLine, lineWidth: 1)
+                            )
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                Spacer()
+                NanoButton("取消", variant: .secondary) {
+                    state.showImportModeSheet = false
+                    dismiss()
+                }
+                NanoButton("确认导入", variant: .primary, fullWidth: true) {
+                    let chosenMode = state.importVideoExportMode
+                    let chosenCodec = state.importTranscodeCodec
+                    let chosenColor = state.importVideoColorOverride
+                    state.showImportModeSheet = false
+                    dismiss()
+                    state.onStartImport?(
+                        state.selectedScans,
+                        state.sanitizedNote,
+                        state.destURL,
+                        chosenMode,
+                        chosenCodec,
+                        chosenColor
+                    )
+                }
+                .frame(width: 150)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 530)
+        .background(windowBg)
+        .preferredColorScheme(.light)
+    }
+
+    private func modeOptionCard(mode: VideoImportExportMode, title: String, subtitle: String, badge: String) -> some View {
+        let active = (state.importVideoExportMode == mode)
+        return Button(action: {
+            state.importVideoExportMode = mode
+        }) {
+            HStack(spacing: 11) {
+                Circle()
+                    .fill(active ? braunOrange : Color(red: 0.78, green: 0.77, blue: 0.74))
+                    .frame(width: 10, height: 10)
+                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 1.5))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(active ? DITFont.semibold(13) : DITFont.medium(13))
+                            .foregroundColor(textPrimary)
+                        Text(badge)
+                            .font(DITFont.bold(9.5))
+                            .foregroundColor(active ? .white : textSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(active ? braunOrange : BraunTheme.slotFill)
+                            .clipShape(Capsule())
+                    }
+                    Text(subtitle)
+                        .font(DITFont.regular(11))
+                        .foregroundColor(textSecondary)
+                        .lineLimit(2)
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(active ? cardBg : cardBg.opacity(0.65))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(active ? braunOrange : dividerLine, lineWidth: active ? 1.5 : 1)
+            )
+            .shadow(color: active ? Color.black.opacity(0.05) : .clear, radius: 3, y: 1)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
