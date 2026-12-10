@@ -7,6 +7,14 @@ public struct PreflightCheckResult: Sendable {
     public let deficitBytes: Int64
     public let rejectionReason: String?
 
+    public init(ok: Bool, requiredBytes: Int64, availableBytes: Int64, deficitBytes: Int64, rejectionReason: String?) {
+        self.ok = ok
+        self.requiredBytes = requiredBytes
+        self.availableBytes = availableBytes
+        self.deficitBytes = deficitBytes
+        self.rejectionReason = rejectionReason
+    }
+
     public var deficitGB: Double {
         Double(deficitBytes) / 1_000_000_000.0
     }
@@ -64,6 +72,27 @@ public enum Preflight {
             deficitBytes: 0,
             rejectionReason: nil
         )
+    }
+
+    public static func checkMultiple(scans: [ScanResult], destRoots: [URL]) -> [PreflightCheckResult] {
+        var seenPaths: Set<String> = []
+        var results: [PreflightCheckResult] = []
+        for dest in destRoots {
+            let stdPath = dest.resolvingSymlinksInPath().standardizedFileURL.path
+            if seenPaths.contains(stdPath) {
+                results.append(PreflightCheckResult(
+                    ok: false,
+                    requiredBytes: 0,
+                    availableBytes: availableVolumeBytes(at: dest),
+                    deficitBytes: 0,
+                    rejectionReason: "存在重复的目标路径: \(dest.lastPathComponent)"
+                ))
+                continue
+            }
+            seenPaths.insert(stdPath)
+            results.append(check(scans: scans, destRoot: dest))
+        }
+        return results
     }
 
     public static func recheckBeforeLive(liveBytes: Int64, destRoot: URL) -> PreflightCheckResult {

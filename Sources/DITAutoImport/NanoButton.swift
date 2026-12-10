@@ -6,6 +6,11 @@ enum NanoButtonVariant {
     case secondary
 }
 
+/// Pure Vector Glazed Ceramic Keycap Button Style (釉面陶瓷质感按钮)
+/// - Secondary: High-fired warm porcelain white keycap (#FFFFFF -> #F3F2EE) with glossy white top specular rim,
+///   sculpted bottom ceramic bevel, and zero bitmap/brownish texture artifacts.
+/// - Primary: Glazed Braun Signal Coral-Orange ceramic keycap (#F1662D -> #CE4610) with glossy top glaze rim.
+/// - Zero `.onContinuousHover` per-pixel invalidations: uses `.onHover(Bool)` for instant, zero-lag 120Hz feel.
 struct NanoButtonStyle: ButtonStyle {
     let variant: NanoButtonVariant
     let isEnabled: Bool
@@ -13,79 +18,114 @@ struct NanoButtonStyle: ButtonStyle {
     @State private var isHovering = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let assetName = (variant == .primary) ? "btn_import_primary" : "btn_secondary_surface"
-        let cornerRadius: CGFloat = (variant == .primary) ? 10 : 8
+        let cornerRadius: CGFloat = (variant == .primary) ? 10.5 : 8.5
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let pressed = configuration.isPressed && isEnabled
+        let hovered = isHovering && isEnabled && !pressed
 
         configuration.label
-            .padding(.horizontal, variant == .primary ? 22 : 12)
-            .padding(.vertical, variant == .primary ? 12 : 7)
+            .padding(.horizontal, variant == .primary ? 22 : 12.5)
+            .padding(.vertical, variant == .primary ? 11.5 : 6.5)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .background(
-                ZStack {
-                    if let nsImg = DITAssets.image(named: assetName) {
-                        Image(nsImage: nsImg)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        LinearGradient(
-                            colors: variant == .primary
-                                ? [Color(red: 0.91, green: 0.37, blue: 0.14), Color(red: 0.83, green: 0.29, blue: 0.08)]
-                                : [Color(red: 0.985, green: 0.982, blue: 0.972), Color(red: 0.953, green: 0.948, blue: 0.933)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    }
-
-                    if variant == .secondary {
-                        Color(red: 0.99, green: 0.985, blue: 0.975).opacity(isHovering && isEnabled ? 0.55 : 0.35)
-                    } else if isHovering && isEnabled && !pressed {
-                        Color.white.opacity(0.08)
-                    }
-
-                    if pressed {
-                        Color.black.opacity(variant == .primary ? 0.14 : 0.06)
-                    }
-                }
+                ceramicFill(pressed: pressed, hovered: hovered)
             )
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .clipShape(shape)
+            // Outer ceramic glaze rim (subtle darker lower lip simulates 1.5mm porcelain thickness)
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        variant == .primary
-                            ? Color(red: 0.72, green: 0.24, blue: 0.06).opacity(isEnabled ? 0.65 : 0.25)
-                            : Color(red: 0.85, green: 0.84, blue: 0.80),
-                        lineWidth: 1
-                    )
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: variant == .primary
+                            ? [
+                                LinenTheme.hex(0xD94B14).opacity(isEnabled ? 0.85 : 0.35),
+                                LinenTheme.hex(0xAD3609).opacity(isEnabled ? 0.95 : 0.35)
+                            ]
+                            : [
+                                hovered ? LinenTheme.hex(0xD6D5CE) : LinenTheme.hex(0xE2E1DC),
+                                hovered ? LinenTheme.hex(0xBFBDBA) : LinenTheme.hex(0xCCCBC4)
+                            ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
             )
+            // Inner top specular glaze catchlight
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(variant == .primary ? 0.34 : 0.95), Color.clear],
-                            startPoint: .top,
-                            endPoint: .center
-                        ),
-                        lineWidth: 1
-                    )
-                    .padding(1)
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(pressed ? 0.15 : (variant == .primary ? 0.46 : 1.0)),
+                            Color.white.opacity(variant == .primary ? 0.05 : 0.30),
+                            Color.clear
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1.1
+                )
+                .padding(1)
             )
+            // Crisp contact + ambient ceramic shadow (fixed radius when hovering, collapses on press)
             .shadow(
                 color: variant == .primary
-                    ? Color(red: 0.85, green: 0.32, blue: 0.08).opacity(isEnabled ? (pressed ? 0.12 : 0.28) : 0.0)
-                    : Color.black.opacity(pressed ? 0.03 : 0.09),
-                radius: pressed ? 1 : (variant == .primary ? 6 : 3),
+                    ? LinenTheme.clay.opacity(isEnabled ? (pressed ? 0.12 : (hovered ? 0.32 : 0.24)) : 0.0)
+                    : LinenTheme.shadow.opacity(pressed ? 0.03 : (hovered ? 0.09 : 0.065)),
+                radius: pressed ? 1 : (variant == .primary ? 7 : 3),
                 x: 0,
-                y: pressed ? 0.5 : (variant == .primary ? 3 : 1.5)
+                y: pressed ? 0.5 : (variant == .primary ? 3.5 : 1.5)
             )
             .offset(y: pressed ? 1.0 : 0.0)
-            .scaleEffect(pressed ? 0.99 : 1.0)
-            .opacity(isEnabled ? 1.0 : 0.48)
-            .animation(.easeOut(duration: 0.10), value: pressed)
-            .animation(.easeOut(duration: 0.14), value: isHovering)
-            .onHover { hovering in
-                isHovering = hovering
+            .scaleEffect(pressed ? 0.992 : 1.0)
+            .opacity(isEnabled ? 1.0 : 0.46)
+            .animation(.easeOut(duration: 0.09), value: pressed)
+            .onHover { isHovering = $0 }
+    }
+
+    @ViewBuilder
+    private func ceramicFill(pressed: Bool, hovered: Bool) -> some View {
+        if variant == .primary {
+            if pressed {
+                LinearGradient(
+                    colors: [LinenTheme.hex(0xC94410), LinenTheme.hex(0xDC511A)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else if hovered {
+                LinearGradient(
+                    colors: [LinenTheme.hex(0xF66F37), LinenTheme.hex(0xE65920), LinenTheme.hex(0xD34912)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                LinearGradient(
+                    colors: [LinenTheme.hex(0xF0652C), LinenTheme.hex(0xE2551D), LinenTheme.hex(0xCE4610)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             }
+        } else {
+            if pressed {
+                // Concave depressed porcelain
+                LinearGradient(
+                    colors: [LinenTheme.hex(0xECECE7), LinenTheme.hex(0xF6F6F3)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else if hovered {
+                LinearGradient(
+                    colors: [Color.white, LinenTheme.hex(0xFDFDFB), LinenTheme.hex(0xF6F5F1)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                LinearGradient(
+                    colors: [Color.white, LinenTheme.hex(0xFBFBF9), LinenTheme.hex(0xF2F1ED)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        }
     }
 }
 
@@ -126,16 +166,17 @@ struct NanoButton: View {
                 }
                 if let icon = systemImage {
                     Image(systemName: icon)
-                        .font(.system(size: variant == .primary ? 14 : 12, weight: .semibold))
+                        .font(.system(size: variant == .primary ? 13.5 : 11.5, weight: .semibold))
                 }
                 Text(title)
-                    .font(variant == .primary ? DITFont.semibold(15) : DITFont.medium(12.5))
+                    .font(variant == .primary ? DITFont.semibold(14.5) : DITFont.medium(12.5))
                     .tracking(0.15)
+                    .lineLimit(1)
             }
             .foregroundColor(
                 variant == .primary
                     ? Color.white
-                    : Color(red: 0.15, green: 0.15, blue: 0.14)
+                    : LinenTheme.ink
             )
         }
         .buttonStyle(NanoButtonStyle(variant: variant, isEnabled: isEnabled, fullWidth: fullWidth))

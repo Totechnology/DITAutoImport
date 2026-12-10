@@ -28,23 +28,23 @@ guard let ctx = CGContext(
     fatalError("Failed to create CGContext")
 }
 
-// Braun Ceramic White gradient background (#F7F6F2 -> #EFECE7)
+// Warm Porcelain White gradient background (#FCFCFA -> #F3F3EF)
 let bgColors = [
-    CGColor(red: 0.968, green: 0.964, blue: 0.948, alpha: 1.0),
-    CGColor(red: 0.937, green: 0.929, blue: 0.906, alpha: 1.0)
+    CGColor(red: 0.988, green: 0.988, blue: 0.980, alpha: 1.0),
+    CGColor(red: 0.953, green: 0.953, blue: 0.937, alpha: 1.0)
 ] as CFArray
 let bgGrad = CGGradient(colorsSpace: cs, colors: bgColors, locations: [0.0, 1.0])!
 ctx.drawLinearGradient(bgGrad, start: CGPoint(x: 0, y: size.height), end: CGPoint(x: 0, y: 0), options: [])
 
-// Subtle recessed ceramic trays at App (x=175, y=220 top-down -> CG y=200) and Applications (x=485)
+// Glazed White Ceramic cards at App (x=175) and Applications (x=485)
 func drawTray(center: CGPoint) {
     let rect = CGRect(x: center.x - 84, y: center.y - 84, width: 168, height: 168)
     let path = CGPath(roundedRect: rect, cornerWidth: 26, cornerHeight: 26, transform: nil)
     ctx.saveGState()
-    ctx.setFillColor(red: 0.922, green: 0.914, blue: 0.894, alpha: 1.0)
+    ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
     ctx.addPath(path)
     ctx.fillPath()
-    ctx.setStrokeColor(red: 0.835, green: 0.825, blue: 0.800, alpha: 1.0)
+    ctx.setStrokeColor(red: 0.863, green: 0.863, blue: 0.839, alpha: 1.0)
     ctx.setLineWidth(1.25)
     ctx.addPath(path)
     ctx.strokePath()
@@ -54,9 +54,9 @@ func drawTray(center: CGPoint) {
 drawTray(center: CGPoint(x: 175, y: 205))
 drawTray(center: CGPoint(x: 485, y: 205))
 
-// Braun Sunset Orange arrow between trays (center y = 205)
+// Braun Signal Orange arrow between trays (#E2551D)
 ctx.saveGState()
-let arrowColor = CGColor(red: 0.878, green: 0.337, blue: 0.106, alpha: 1.0)
+let arrowColor = CGColor(red: 0.886, green: 0.333, blue: 0.114, alpha: 1.0)
 ctx.setStrokeColor(arrowColor)
 ctx.setFillColor(arrowColor)
 ctx.setLineWidth(3.5)
@@ -80,9 +80,9 @@ NSGraphicsContext.current = nsCtx
 
 let titleAttr: [NSAttributedString.Key: Any] = [
     .font: NSFont.systemFont(ofSize: 22, weight: .semibold),
-    .foregroundColor: NSColor(red: 0.114, green: 0.114, blue: 0.122, alpha: 1.0)
+    .foregroundColor: NSColor(red: 0.290, green: 0.251, blue: 0.220, alpha: 1.0)
 ]
-let titleStr = "DIT Auto Import  v1.5.0"
+let titleStr = "DIT Auto Import  v2.0"
 let titleSize = (titleStr as NSString).size(withAttributes: titleAttr)
 (titleStr as NSString).draw(
     at: CGPoint(x: (CGFloat(width) - titleSize.width) / 2.0, y: CGFloat(height) - 58),

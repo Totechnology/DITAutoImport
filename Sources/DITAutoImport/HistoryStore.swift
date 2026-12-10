@@ -1,12 +1,32 @@
 import Foundation
 import DITCore
 
-struct TaskHistoryEntry: Codable {
+struct TaskHistoryEntry: Codable, Identifiable, Equatable {
+    let id: UUID
+    let jobId: String?
     let timestamp: Date
     let deviceName: String
     let note: String
     let resultText: String
     let status: JobStatus
+
+    init(
+        id: UUID = UUID(),
+        jobId: String? = nil,
+        timestamp: Date,
+        deviceName: String,
+        note: String,
+        resultText: String,
+        status: JobStatus
+    ) {
+        self.id = id
+        self.jobId = jobId
+        self.timestamp = timestamp
+        self.deviceName = deviceName
+        self.note = note
+        self.resultText = resultText
+        self.status = status
+    }
 }
 
 final class HistoryStore {
@@ -29,6 +49,18 @@ final class HistoryStore {
         if entries.count > 10 {
             entries = Array(entries.prefix(10))
         }
+    }
+
+    func remove(id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll { $0.id == id }
+    }
+
+    func clearAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll()
     }
 
     func recent() -> [TaskHistoryEntry] {

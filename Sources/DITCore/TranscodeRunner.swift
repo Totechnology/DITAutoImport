@@ -262,36 +262,154 @@ public enum TranscodeResolutionCap: String, CaseIterable, Codable, Identifiable,
     }
 }
 
+public enum TranscodeScenario: String, CaseIterable, Codable, Identifiable, Sendable {
+    case proxy
+    case archive
+    case delivery
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .proxy: return "代理制作"
+        case .archive: return "存档备份"
+        case .delivery: return "分发预览"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .proxy: return "轻量化 1080p 离线剪辑代理 · 流畅不卡顿，参数可自由微调"
+        case .archive: return "原片分辨率 10-bit 调色母版 · 长期冷备归档，保留完整宽容度"
+        case .delivery: return "高兼容 Rec.709 MP4 · 甲方审片与平台分发直出，码率画质可调"
+        }
+    }
+}
+
+public enum TranscodeFrameRateCap: String, CaseIterable, Codable, Identifiable, Sendable {
+    case original = "original"
+    case fps24 = "24"
+    case fps25 = "25"
+    case fps30 = "30"
+    case fps60 = "60"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .original: return "原片帧率"
+        case .fps24: return "24 fps"
+        case .fps25: return "25 fps"
+        case .fps30: return "30 fps"
+        case .fps60: return "60 fps"
+        }
+    }
+
+    public var numericFPS: String? {
+        self == .original ? nil : rawValue
+    }
+}
+
+public enum TranscodeAudioPreset: String, CaseIterable, Codable, Identifiable, Sendable {
+    case copyPassthru = "copy"
+    case aac256 = "aac256"
+    case aac128 = "aac128"
+    case mute = "mute"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .copyPassthru: return "原音直通"
+        case .aac256: return "AAC 256k"
+        case .aac128: return "AAC 128k"
+        case .mute: return "静音导出"
+        }
+    }
+}
+
 public struct TranscodeOptions: Sendable {
+    public var scenario: TranscodeScenario
     public var codecPreset: TranscodeCodecPreset
     public var format: TranscodeContainer
     public var grading: ColorGradingConfig
     public var qualityRF: Int
+    public var targetBitrateMbps: Int?
     public var maxResolution: TranscodeResolutionCap
+    public var targetFPS: TranscodeFrameRateCap
+    public var audioPreset: TranscodeAudioPreset
     public var outputDir: URL
 
     public init(
+        scenario: TranscodeScenario = .archive,
         codecPreset: TranscodeCodecPreset = .prores422HQ,
         format: TranscodeContainer? = nil,
         grading: ColorGradingConfig = ColorGradingConfig(),
         qualityRF: Int = 20,
+        targetBitrateMbps: Int? = nil,
         maxResolution: TranscodeResolutionCap = .original,
+        targetFPS: TranscodeFrameRateCap = .original,
+        audioPreset: TranscodeAudioPreset = .copyPassthru,
         outputDir: URL = TranscodeOptions.defaultOutputDir()
     ) {
+        self.scenario = scenario
         self.codecPreset = codecPreset
         let resolvedFormat = format.flatMap { codecPreset.supportedContainers.contains($0) ? $0 : nil }
             ?? codecPreset.defaultContainer
         self.format = resolvedFormat
         self.grading = grading
         self.qualityRF = qualityRF
+        self.targetBitrateMbps = targetBitrateMbps
         self.maxResolution = maxResolution
+        self.targetFPS = targetFPS
+        self.audioPreset = audioPreset
         self.outputDir = outputDir
+    }
+
+    public mutating func applyScenario(_ scenario: TranscodeScenario) {
+        self.scenario = scenario
+        switch scenario {
+        case .proxy:
+            selectCodecPreset(.prores422Proxy)
+            self.format = .mov
+            self.maxResolution = .fhd1080p
+            self.targetFPS = .original
+            self.audioPreset = .aac128
+            self.qualityRF = 24
+            self.targetBitrateMbps = nil
+            self.grading.enableCST = true
+            self.grading.outputSpace = .rec709
+            self.grading.advancedOutputEnabled = false
+        case .archive:
+            selectCodecPreset(.prores422HQ)
+            self.format = .mov
+            self.maxResolution = .original
+            self.targetFPS = .original
+            self.audioPreset = .copyPassthru
+            self.qualityRF = 18
+            self.targetBitrateMbps = nil
+            self.grading.enableCST = false
+        case .delivery:
+            selectCodecPreset(.vtH265_10bit)
+            self.format = .mp4
+            self.maxResolution = .fhd1080p
+            self.targetFPS = .original
+            self.audioPreset = .aac256
+            self.qualityRF = 20
+            self.targetBitrateMbps = 18
+            self.grading.enableCST = true
+            self.grading.outputSpace = .rec709
+            self.grading.advancedOutputEnabled = false
+        }
     }
 
     public mutating func selectCodecPreset(_ preset: TranscodeCodecPreset) {
         self.codecPreset = preset
         if !preset.supportedContainers.contains(self.format) {
             self.format = preset.defaultContainer
+        }
+        if !preset.usesQualityRF {
+            self.targetBitrateMbps = nil
         }
     }
 
@@ -410,18 +528,42 @@ public final class TranscodeRunner {
     private static let fpsRegex = try! NSRegularExpression(pattern: #"\(([\d.]+)\s*fps,\s*avg\s*([\d.]+)\s*fps,\s*ETA\s*([^)]+)\)"#)
 
     private let lock = NSLock()
+    private static let outputNamingLock = NSLock()
     private var currentProcess: Process?
     private let proResTranscoder = ProResLogTranscoder()
+    private var childRunners: [TranscodeRunner] = []
     private var cancelled = false
 
     public init() {}
+
+    public func registerChildRunner(_ child: TranscodeRunner) {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        if !alreadyCancelled {
+            childRunners.append(child)
+        }
+        lock.unlock()
+        if alreadyCancelled {
+            child.cancel()
+        }
+    }
+
+    public func clearChildRunners() {
+        lock.lock()
+        childRunners.removeAll()
+        lock.unlock()
+    }
 
     public func cancel() {
         lock.lock()
         cancelled = true
         let proc = currentProcess
+        let children = childRunners
         lock.unlock()
         proResTranscoder.cancel()
+        for child in children {
+            child.cancel()
+        }
         if let p = proc, p.isRunning {
             p.terminate()
         }
@@ -467,6 +609,7 @@ public final class TranscodeRunner {
                 lutLibrary: lutLibrary,
                 maxResolution: options.maxResolution,
                 qualityRF: options.qualityRF,
+                targetBitrateMbps: options.targetBitrateMbps,
                 progress: progress
             )
         } else if options.grading.isActive {
@@ -514,6 +657,8 @@ public final class TranscodeRunner {
             throw TranscodeError.outputVerificationFailed("输出文件为空或不存在")
         }
 
+        Self.outputNamingLock.lock()
+        defer { Self.outputNamingLock.unlock() }
         let committedURL = resolveUniqueOutputURL(dir: options.outputDir, stem: "\(stem)_\(suffixTag)", ext: ext, fm: fm)
         try fm.moveItem(at: partialURL, to: committedURL)
         return committedURL
@@ -528,6 +673,48 @@ public final class TranscodeRunner {
         return "\(cleanCodec)_\(colorTag)"
     }
 
+    public static func buildHandBrakeArguments(
+        sourceURL: URL,
+        partialURL: URL,
+        container: TranscodeContainer,
+        options: TranscodeOptions
+    ) -> [String] {
+        var args: [String] = [
+            "-i", sourceURL.path,
+            "-o", partialURL.path,
+            "-f", container.rawValue,
+            "-e", options.codecPreset.handBrakeEncoderName
+        ]
+
+        if let prof = options.codecPreset.handBrakeEncoderProfile {
+            args.append(contentsOf: ["--encoder-profile", prof])
+        }
+        if options.codecPreset.usesQualityRF {
+            if let mbps = options.targetBitrateMbps, mbps > 0 {
+                args.append(contentsOf: ["-b", "\(mbps * 1000)"])
+            } else {
+                args.append(contentsOf: ["-q", "\(options.qualityRF)"])
+            }
+        }
+        if let dims = options.maxResolution.dimensions {
+            args.append(contentsOf: ["--maxWidth", "\(dims.width)", "--maxHeight", "\(dims.height)"])
+        }
+        if let fps = options.targetFPS.numericFPS {
+            args.append(contentsOf: ["-r", fps, "--cfr"])
+        }
+        switch options.audioPreset {
+        case .copyPassthru:
+            args.append(contentsOf: ["--all-audio", "--aencoder", "copy:aac,copy:ac3,copy:eac3,copy:mp3", "--audio-fallback", "av_aac"])
+        case .aac256:
+            args.append(contentsOf: ["--aencoder", "av_aac", "-B", "256"])
+        case .aac128:
+            args.append(contentsOf: ["--aencoder", "av_aac", "-B", "128"])
+        case .mute:
+            args.append(contentsOf: ["--audio", "none"])
+        }
+        return args
+    }
+
     private func runHandBrakeCLI(
         sourceURL: URL,
         partialURL: URL,
@@ -540,23 +727,12 @@ public final class TranscodeRunner {
             throw TranscodeError.engineNotFound
         }
 
-        var args: [String] = [
-            "-i", sourceURL.path,
-            "-o", partialURL.path,
-            "-f", container.rawValue,
-            "-e", options.codecPreset.handBrakeEncoderName
-        ]
-
-        if let prof = options.codecPreset.handBrakeEncoderProfile {
-            args.append(contentsOf: ["--encoder-profile", prof])
-        }
-        if options.codecPreset.usesQualityRF {
-            args.append(contentsOf: ["-q", "\(options.qualityRF)"])
-        }
-        if let dims = options.maxResolution.dimensions {
-            args.append(contentsOf: ["--maxWidth", "\(dims.width)", "--maxHeight", "\(dims.height)"])
-        }
-        args.append(contentsOf: ["--all-audio", "--aencoder", "copy:aac,copy:ac3,copy:eac3,copy:mp3", "--audio-fallback", "av_aac"])
+        let args = Self.buildHandBrakeArguments(
+            sourceURL: sourceURL,
+            partialURL: partialURL,
+            container: container,
+            options: options
+        )
 
         let proc = Process()
         proc.executableURL = bin

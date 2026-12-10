@@ -7,9 +7,15 @@ public final class RunLog {
     private let timestampTag: String
     private let jobPrefix: String
     private let logsDir: URL
-    private var lines: [String] = []
+    private var recentLines: [String] = []
+    private let maxRecentLines = 80
     private var copiedDestinations: [String] = []
     private var committedFolders: [String] = []
+    private var fileHandle: FileHandle?
+    private let isoFormatter: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        return fmt
+    }()
     private let queue = DispatchQueue(label: "io.github.ditautoimport.RunLog")
 
     public static func defaultLogsDir() -> URL {
@@ -27,12 +33,27 @@ public final class RunLog {
         self.timestampTag = f.string(from: Date())
         self.jobPrefix = String(jobId.prefix(8))
 
-        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
 
         let suffix = "\(timestampTag)-\(jobPrefix)"
         self.logURL = Self.uniqueURL(dir: logsDir, prefix: "run-\(suffix)", ext: "log")
         self.rollbackURL = Self.uniqueURL(dir: logsDir, prefix: "rollback-\(suffix)", ext: "sh")
         self.errorReportURL = Self.uniqueURL(dir: logsDir, prefix: "error-report-\(suffix)", ext: "txt")
+
+        _ = fm.createFile(atPath: self.logURL.path, contents: nil)
+        self.fileHandle = try? FileHandle(forWritingTo: self.logURL)
+    }
+
+    deinit {
+        try? fileHandle?.close()
+    }
+
+    public func close() {
+        queue.sync {
+            try? fileHandle?.close()
+            fileHandle = nil
+        }
     }
 
     private static func uniqueURL(dir: URL, prefix: String, ext: String) -> URL {
@@ -47,20 +68,31 @@ public final class RunLog {
 
     public func logEvent(_ message: String) {
         queue.sync {
-            let ts = ISO8601DateFormatter().string(from: Date())
-            let line = "[\(ts)] \(message)"
-            lines.append(line)
-            flush()
+            let ts = isoFormatter.string(from: Date())
+            appendLineUnlocked("[\(ts)] \(message)")
         }
     }
 
     public func logCopy(srcPath: String, dstPath: String, bytes: Int64, md5: String) {
         queue.sync {
-            let ts = ISO8601DateFormatter().string(from: Date())
-            let line = "[\(ts)] COPY \(srcPath) → \(dstPath) + \(bytes) bytes (md5=\(md5))"
-            lines.append(line)
+            let ts = isoFormatter.string(from: Date())
             copiedDestinations.append(dstPath)
-            flush()
+            appendLineUnlocked("[\(ts)] COPY \(srcPath) → \(dstPath) + \(bytes) bytes (md5=\(md5))")
+        }
+    }
+
+    /// Batch version for multi-destination copies to avoid multiple queue hops per file.
+    public func logMultiCopy(srcPath: String, dstPaths: [String], bytes: Int64, hash: String) {
+        queue.sync {
+            let ts = isoFormatter.string(from: Date())
+            var chunk = ""
+            for dstPath in dstPaths {
+                copiedDestinations.append(dstPath)
+                let line = "[\(ts)] COPY \(srcPath) → \(dstPath) + \(bytes) bytes (md5=\(hash))"
+                recordRecentUnlocked(line)
+                chunk += line + "\n"
+            }
+            writeRawUnlocked(chunk)
         }
     }
 
@@ -116,21 +148,40 @@ public final class RunLog {
         queue.sync {
             let content = """
             DITAutoImport 错误报告
-            时间: \(ISO8601DateFormatter().string(from: Date()))
+            时间: \(isoFormatter.string(from: Date()))
             摘要: \(title)
             详情:
             \(detail)
 
             最近日志 (\(logURL.path)):
-            \(lines.suffix(50).joined(separator: "\n"))
+            \(recentLines.suffix(50).joined(separator: "\n"))
             """
             try? content.write(to: errorReportURL, atomically: true, encoding: .utf8)
         }
     }
 
-    private func flush() {
-        let text = lines.joined(separator: "\n") + "\n"
-        try? text.write(to: logURL, atomically: true, encoding: .utf8)
+    private func recordRecentUnlocked(_ line: String) {
+        recentLines.append(line)
+        if recentLines.count > maxRecentLines * 2 {
+            recentLines.removeFirst(recentLines.count - maxRecentLines)
+        }
+    }
+
+    private func appendLineUnlocked(_ line: String) {
+        recordRecentUnlocked(line)
+        writeRawUnlocked(line + "\n")
+    }
+
+    private func writeRawUnlocked(_ text: String) {
+        let data = Data(text.utf8)
+        if fileHandle == nil {
+            if !FileManager.default.fileExists(atPath: logURL.path) {
+                _ = FileManager.default.createFile(atPath: logURL.path, contents: nil)
+            }
+            fileHandle = try? FileHandle(forWritingTo: logURL)
+            _ = try? fileHandle?.seekToEnd()
+        }
+        try? fileHandle?.write(contentsOf: data)
     }
 
     /// Appends additional committed folders (such as `-709-` restoration outputs) to an existing log and rollback script.

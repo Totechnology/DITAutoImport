@@ -9,6 +9,8 @@ private struct QueuedJob {
     let scan: ScanResult
     let note: String
     let destRoot: URL
+    let extraDestRoots: [URL]
+    let hashAlgorithm: HashAlgorithm
     let resumingJournal: JobJournal?
     let videoExportMode: VideoImportExportMode
     let restoreCodec: TranscodeCodecPreset
@@ -20,9 +22,11 @@ private struct QueuedJob {
             scan: scan,
             note: note,
             destRoot: destRoot,
+            extraDestRoots: [],
+            hashAlgorithm: .md5,
             resumingJournal: journal,
             videoExportMode: .originalOnly,
-            restoreCodec: .prores422,
+            restoreCodec: .vtH265_10bit,
             videoColorOverride: nil
         )
     }
@@ -34,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
     private var usbWatcher: USBWatcher!
     private var mainWindow: NSWindow?
     private var appState: AppState!
+    @MainActor private let liveCameraPreview = LiveCameraPreview()
 
     private let scanQueue = DispatchQueue(label: "io.github.ditautoimport.scan", qos: .userInitiated, attributes: .concurrent)
     private let jobQueue = DispatchQueue(label: "io.github.ditautoimport.jobs", qos: .userInitiated)
@@ -83,6 +88,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === mainWindow {
+            appState?.onStopLivePreview?()
+        }
         sender.orderOut(nil)
         return false
     }
@@ -95,12 +103,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         state.resumableJobs = JournalStore.listInterruptedJobs()
         state.availableLUTs = LUTLibrary.shared.allLUTs()
 
-        // Tab 1 callbacks (Import + Modal Video 709 Export Decision)
-        state.onStartImport = { [weak self] scans, note, destURL, mode, codec, colorOverride in
+        // Tab 1 callbacks (Import + Multi-Destination Presets + Report PDF + Modal Video 709 Decision)
+        state.onStartImport = { [weak self] scans, note, destURL, extraDestURLs, hashAlg, mode, codec, colorOverride in
             self?.startBatchImport(
                 scans: scans,
                 note: note,
                 destURL: destURL,
+                extraDestURLs: extraDestURLs,
+                hashAlgorithm: hashAlg,
                 videoExportMode: mode,
                 codec: codec,
                 colorOverride: colorOverride
@@ -114,6 +124,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         }
         state.onPickDestination = { [weak self] in
             self?.pickDestinationFolder()
+        }
+        state.onAddExtraDestination = { [weak self] in
+            self?.addExtraDestinationFolder()
+        }
+        state.onRemoveExtraDestination = { [weak self] idx in
+            guard let self = self, idx >= 0, idx < self.appState.extraDestURLs.count else { return }
+            self.appState.extraDestURLs.remove(at: idx)
+            self.appState.activeDestinationPresetID = nil
+        }
+        state.onSaveDestinationPreset = { [weak self] name in
+            self?.saveDestinationPreset(name: name)
+        }
+        state.onApplyDestinationPreset = { [weak self] preset in
+            self?.applyDestinationPreset(preset)
+        }
+        state.onDeleteDestinationPreset = { [weak self] id in
+            try? DestinationPresetStore.shared.delete(id: id)
+            self?.appState.destinationPresets = DestinationPresetStore.shared.list()
+            if self?.appState.activeDestinationPresetID == id {
+                self?.appState.activeDestinationPresetID = nil
+            }
+        }
+        state.onExportTaskReportPDF = { [weak self] records, title in
+            self?.exportTaskReportPDF(records: records, title: title)
+        }
+        state.onExportWeeklyReportPDF = { [weak self] in
+            self?.exportWeeklyReportPDF()
         }
         state.onOpenLogs = {
             let dir = RunLog.defaultLogsDir()
@@ -134,6 +171,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         }
         state.onResumeInterruptedJob = { [weak self] journal in
             self?.resumeInterruptedJobManually(journal)
+        }
+        state.onDeleteResumableJob = { [weak self] journal in
+            guard let self = self else { return }
+            JournalStore.deleteInterruptedJob(jobId: journal.jobId, removeStagingFolders: true)
+            self.appState.resumableJobs = JournalStore.listInterruptedJobs()
+            self.appState.statusMessage = "已删除待续传任务“\(journal.note)”，重新插卡不再自动续传"
+        }
+        state.onDeleteHistoryEntry = { [weak self] entryID in
+            guard let self = self else { return }
+            if let found = HistoryStore.shared.recent().first(where: { $0.id == entryID }),
+               let jid = found.jobId,
+               JournalStore.listInterruptedJobs().contains(where: { $0.jobId == jid }) {
+                JournalStore.deleteInterruptedJob(jobId: jid, removeStagingFolders: true)
+            }
+            HistoryStore.shared.remove(id: entryID)
+            self.appState.history = HistoryStore.shared.recent()
+            self.appState.resumableJobs = JournalStore.listInterruptedJobs()
+        }
+        state.onClearAllTaskRecords = { [weak self] in
+            guard let self = self else { return }
+            JournalStore.deleteAllInterruptedJobs(removeStagingFolders: true)
+            HistoryStore.shared.clearAll()
+            self.appState.history = []
+            self.appState.resumableJobs = []
+            self.appState.statusMessage = "已清空全部最近任务与断点续传记录"
         }
 
         // Tab 2 callbacks (Technical Transcode & CST Restoration)
@@ -263,20 +325,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
             self?.cancelVideoDyeBatch()
         }
 
+        // Tab 4 callbacks (Local Live Camera Preview + Real-Time Log -> Rec.709 CST)
+        liveCameraPreview.onSourcesChanged = { [weak state] sources in
+            state?.liveCameraSources = sources
+        }
+        liveCameraPreview.onCSTLayerChanged = { [weak state] cstLayer in
+            state?.liveCSTLayer = cstLayer
+        }
+        liveCameraPreview.onPreviewChanged = { [weak state] status, layer in
+            state?.livePreviewLayer = layer
+            state?.liveCameraStatus = status
+        }
+        state.onRefreshLiveCameras = { [weak self] in
+            self?.liveCameraPreview.refreshSources()
+        }
+        state.onStartLivePreview = { [weak self] cameraID in
+            guard let self = self else { return }
+            self.liveCameraPreview.setInputColorSpace(self.appState.liveInputColorSpace)
+            self.liveCameraPreview.setCSTBypassed(self.appState.liveBypassCST)
+            self.liveCameraPreview.start(cameraID: cameraID)
+        }
+        state.onStopLivePreview = { [weak self] in
+            self?.liveCameraPreview.stop()
+        }
+        state.onSetLiveColorSpace = { [weak self] profile in
+            guard let self = self else { return }
+            self.appState.liveInputColorSpace = profile
+            self.appState.liveBypassCST = false
+            self.liveCameraPreview.setCSTBypassed(false)
+            self.liveCameraPreview.setInputColorSpace(profile)
+        }
+        state.onSetLiveBypassCST = { [weak self] bypassed in
+            guard let self = self else { return }
+            self.appState.liveBypassCST = bypassed
+            self.liveCameraPreview.setCSTBypassed(bypassed)
+        }
+
         self.appState = state
 
         let hosting = NSHostingController(rootView: MainWindowView(state: state))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1140, height: 720),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 1180, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = "DIT Auto Import"
+        window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = false
         window.appearance = NSAppearance(named: .aqua)
-        window.backgroundColor = NSColor(red: 0.957, green: 0.953, blue: 0.937, alpha: 1.0)
+        window.backgroundColor = NSColor(red: 0.973, green: 0.973, blue: 0.961, alpha: 1.0) // #F8F8F5 Warm Porcelain White
         window.minSize = NSSize(width: 1140, height: 720)
         window.contentViewController = hosting
         window.delegate = self
@@ -447,7 +546,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
             }
             state.unrecognizedDevices = unknown
             if !scans.isEmpty && !state.isJobRunning {
-                state.statusMessage = "已就绪：请输入出行备注并点击“开始安全导入”"
+                state.statusMessage = "已就绪：请输入拍摄备注并点击「导入」"
             } else if scans.isEmpty && !state.isJobRunning {
                 state.statusMessage = "支持 Sony · DJI · Canon · Fujifilm · Panasonic 自动识别"
             }
@@ -519,9 +618,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         if panel.runModal() == .OK, let url = panel.url {
             DestinationBookmarkStore.saveSelection(url)
             appState.destURL = url
+            appState.activeDestinationPresetID = nil
             if url.standardizedFileURL.path != DestinationBookmarkStore.defaultDesktopURL.standardizedFileURL.path {
                 appState.lastSavedURL = url
             }
+        }
+    }
+
+    @MainActor
+    private func addExtraDestinationFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = appState.destURL.deletingLastPathComponent()
+        panel.prompt = "添加备份目标盘"
+        if panel.runModal() == .OK, let url = panel.url {
+            let std = url.standardizedFileURL.path
+            let existing = Set(appState.allDestURLs.map { $0.standardizedFileURL.path })
+            if existing.contains(std) {
+                appState.bannerNotice = "该路径已在当前目标列表中：\(url.lastPathComponent)"
+                return
+            }
+            appState.extraDestURLs.append(url)
+            appState.activeDestinationPresetID = nil
+        }
+    }
+
+    @MainActor
+    private func saveDestinationPreset(name: String) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let preset = DestinationPreset(name: clean, paths: appState.allDestURLs.map(\.path))
+        do {
+            try DestinationPresetStore.shared.save(preset)
+            appState.destinationPresets = DestinationPresetStore.shared.list()
+            appState.activeDestinationPresetID = preset.id
+            appState.bannerNotice = "已保存多盘预设「\(clean)」（共 \(preset.paths.count) 条路径）"
+        } catch {
+            appState.bannerNotice = "保存预设失败：\(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    private func applyDestinationPreset(_ preset: DestinationPreset) {
+        guard let first = preset.paths.first else { return }
+        let primaryURL = URL(fileURLWithPath: first, isDirectory: true)
+        appState.destURL = primaryURL
+        DestinationBookmarkStore.saveSelection(primaryURL)
+        appState.extraDestURLs = preset.paths.dropFirst().map { URL(fileURLWithPath: $0, isDirectory: true) }
+        appState.activeDestinationPresetID = preset.id
+        appState.bannerNotice = "已一键切换预设「\(preset.name)」（\(preset.paths.count) 路径）"
+    }
+
+    @MainActor
+    private func exportTaskReportPDF(records: [OffloadReportRecord], title: String) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd-HHmm"
+        panel.nameFieldStringValue = "DIT-拷卡报告-\(df.string(from: Date())).pdf"
+        panel.prompt = "导出 PDF 报告"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try PDFReportGenerator.exportTaskReportPDF(records: records, title: title, to: url)
+            appState.showReportSheet = false
+            appState.bannerNotice = "已导出拷卡报告 PDF：\(url.lastPathComponent)"
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            appState.bannerNotice = "导出 PDF 失败：\(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    private func exportWeeklyReportPDF() {
+        let week = OffloadReportStore.shared.recordsInWeek(containing: Date())
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd"
+        panel.nameFieldStringValue = "DIT-周报-\(df.string(from: week.start))-\(df.string(from: week.end)).pdf"
+        panel.prompt = "导出周报 PDF"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try PDFReportGenerator.exportWeeklyReportPDF(
+                records: week.records,
+                weekStart: week.start,
+                weekEnd: week.end,
+                to: url
+            )
+            appState.showReportSheet = false
+            appState.bannerNotice = "已导出本周客户周报 PDF：\(url.lastPathComponent)"
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            appState.bannerNotice = "导出周报 PDF 失败：\(error.localizedDescription)"
         }
     }
 
@@ -906,6 +1097,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
             outputDir: appState.photoLUTOutputDir
         )
         let snapshot = targetIndices.map { appState.photoLUTItems[$0] }
+        var indexByID: [UUID: Int] = [:]
+        indexByID.reserveCapacity(appState.photoLUTItems.count)
+        for (i, it) in appState.photoLUTItems.enumerated() {
+            indexByID[it.id] = i
+        }
 
         photoCancelLock.lock()
         photoBatchCancelled = false
@@ -925,10 +1121,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
             let sem = DispatchSemaphore(value: workersCount)
             let group = DispatchGroup()
 
+            struct PendingPhotoPatch: Sendable {
+                let id: UUID
+                let status: TranscodeItemStatus
+                let outputPath: String?
+                let errorMessage: String?
+            }
+
             var doneCount = 0
             var failCount = 0
             var finishedCount = 0
             var didCancel = false
+            var pendingPatches: [PendingPhotoPatch] = []
+            var lastUIEmit = Date.distantPast
+
+            func flushPatchesToUI(latestFileName: String?, force: Bool) {
+                countLock.lock()
+                let now = Date()
+                if !force && now.timeIntervalSince(lastUIEmit) < 0.065 {
+                    countLock.unlock()
+                    return
+                }
+                lastUIEmit = now
+                let patches = pendingPatches
+                pendingPatches.removeAll(keepingCapacity: true)
+                let fin = finishedCount
+                countLock.unlock()
+
+                guard !patches.isEmpty || force else { return }
+                Task { @MainActor in
+                    let count = self.appState.photoLUTItems.count
+                    for p in patches {
+                        if let fastIdx = indexByID[p.id], fastIdx < count, self.appState.photoLUTItems[fastIdx].id == p.id {
+                            self.appState.photoLUTItems[fastIdx].status = p.status
+                            if let out = p.outputPath { self.appState.photoLUTItems[fastIdx].outputPath = out }
+                            if let err = p.errorMessage { self.appState.photoLUTItems[fastIdx].errorMessage = err }
+                        } else if let fallbackIdx = self.appState.photoLUTItems.firstIndex(where: { $0.id == p.id }) {
+                            self.appState.photoLUTItems[fallbackIdx].status = p.status
+                            if let out = p.outputPath { self.appState.photoLUTItems[fallbackIdx].outputPath = out }
+                            if let err = p.errorMessage { self.appState.photoLUTItems[fallbackIdx].errorMessage = err }
+                        }
+                    }
+                    self.appState.photoLUTProgress = Double(fin) / Double(max(1, total))
+                    if let fn = latestFileName {
+                        self.appState.photoLUTStatusText = "[\(fin)/\(total)] 已完成 \(fn)"
+                    }
+                }
+            }
 
             for item in snapshot {
                 let itemID = item.id
@@ -951,53 +1190,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
                     let c = self.photoBatchCancelled
                     self.photoCancelLock.unlock()
                     if c {
-                        Task { @MainActor in
-                            if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
-                                self.appState.photoLUTItems[idx].status = .cancelled
-                            }
-                        }
+                        countLock.lock()
+                        pendingPatches.append(PendingPhotoPatch(id: itemID, status: .cancelled, outputPath: nil, errorMessage: nil))
+                        countLock.unlock()
+                        flushPatchesToUI(latestFileName: nil, force: false)
                         return
                     }
 
-                    Task { @MainActor in
-                        if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
-                            self.appState.photoLUTItems[idx].status = .running
-                        }
-                    }
+                    countLock.lock()
+                    pendingPatches.append(PendingPhotoPatch(id: itemID, status: .running, outputPath: nil, errorMessage: nil))
+                    countLock.unlock()
+                    flushPatchesToUI(latestFileName: nil, force: false)
 
-                    do {
-                        let outURL = try PhotoLUTProcessor.processPhoto(sourceURL: item.sourceURL, options: options)
-                        countLock.lock()
-                        doneCount += 1
-                        finishedCount += 1
-                        let fin = finishedCount
-                        countLock.unlock()
-                        Task { @MainActor in
-                            if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
-                                self.appState.photoLUTItems[idx].status = .done
-                                self.appState.photoLUTItems[idx].outputPath = outURL.path
-                            }
-                            self.appState.photoLUTProgress = Double(fin) / Double(total)
-                            self.appState.photoLUTStatusText = "[\(fin)/\(total)] 已完成 \(item.fileName)"
-                        }
-                    } catch {
-                        countLock.lock()
-                        failCount += 1
-                        finishedCount += 1
-                        let fin = finishedCount
-                        countLock.unlock()
-                        Task { @MainActor in
-                            if let idx = self.appState.photoLUTItems.firstIndex(where: { $0.id == itemID }) {
-                                self.appState.photoLUTItems[idx].status = .failed
-                                self.appState.photoLUTItems[idx].errorMessage = error.localizedDescription
-                            }
-                            self.appState.photoLUTProgress = Double(fin) / Double(total)
+                    autoreleasepool {
+                        do {
+                            let outURL = try PhotoLUTProcessor.processPhoto(sourceURL: item.sourceURL, options: options)
+                            countLock.lock()
+                            doneCount += 1
+                            finishedCount += 1
+                            pendingPatches.append(PendingPhotoPatch(id: itemID, status: .done, outputPath: outURL.path, errorMessage: nil))
+                            countLock.unlock()
+                            flushPatchesToUI(latestFileName: item.fileName, force: false)
+                        } catch {
+                            countLock.lock()
+                            failCount += 1
+                            finishedCount += 1
+                            pendingPatches.append(PendingPhotoPatch(id: itemID, status: .failed, outputPath: nil, errorMessage: error.localizedDescription))
+                            countLock.unlock()
+                            flushPatchesToUI(latestFileName: nil, force: false)
                         }
                     }
                 }
             }
 
             group.wait()
+            flushPatchesToUI(latestFileName: nil, force: true)
 
             if didCancel {
                 Task { @MainActor in
@@ -1193,6 +1420,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         scans: [ScanResult],
         note: String,
         destURL: URL,
+        extraDestURLs: [URL],
+        hashAlgorithm: HashAlgorithm,
         videoExportMode: VideoImportExportMode,
         codec: TranscodeCodecPreset,
         colorOverride: ColorSpaceProfile?
@@ -1200,13 +1429,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         guard !scans.isEmpty else { return }
         DestinationBookmarkStore.saveSelection(destURL)
         let names = scans.map(\.volumeName).joined(separator: " + ")
-        Notifier.send(title: "开始导入", body: "\(names) · 备注：\(note)")
+        let destDesc = extraDestURLs.isEmpty ? "单盘" : "\(extraDestURLs.count + 1) 盘同步"
+        Notifier.send(title: "开始导入（\(destDesc)）", body: "\(names) · 备注：\(note)")
 
         for scan in scans {
             enqueueJob(QueuedJob(
                 scan: scan,
                 note: note,
                 destRoot: destURL,
+                extraDestRoots: extraDestURLs,
+                hashAlgorithm: hashAlgorithm,
                 resumingJournal: nil,
                 videoExportMode: videoExportMode,
                 restoreCodec: codec,
@@ -1247,11 +1479,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
     }
 
     private func executeJob(_ job: QueuedJob) {
+        let jobCreatedAt = Date()
         let accessed = job.destRoot.startAccessingSecurityScopedResource()
+        let accessedExtras = job.extraDestRoots.map { ($0, $0.startAccessingSecurityScopedResource()) }
         defer {
             if accessed { job.destRoot.stopAccessingSecurityScopedResource() }
+            for (u, ok) in accessedExtras where ok { u.stopAccessingSecurityScopedResource() }
         }
 
+        let destCount = 1 + job.extraDestRoots.count
         let jobTitle = "\(job.scan.effectiveDisplayName) (\(job.scan.volumeName)) · \(job.note)"
         DispatchQueue.main.async {
             self.activeJobDescription = jobTitle
@@ -1268,7 +1504,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
                 self.appState?.liveCompleted = 0
                 self.appState?.totalFiles = job.scan.files.count
                 self.appState?.liveTotal = job.scan.livePrimaryCount
-                self.appState?.statusMessage = "准备执行导入流水线…"
+                self.appState?.copyDestCount = destCount
+                self.appState?.perDestProgress = [Double](repeating: 0, count: destCount)
+                self.appState?.perDestSpeedMBps = [Double](repeating: 0, count: destCount)
+                self.appState?.totalSpeedMBps = 0
+                self.appState?.copyRetryCount = 0
+                self.appState?.statusMessage = destCount > 1 ? "准备多路径同步导入（\(destCount) 盘）…" : "准备执行导入流水线…"
             }
         }
 
@@ -1284,16 +1525,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
             destRoot: job.destRoot,
             reservedFolderNames: &reservedNamesInSession,
             resumingJournal: job.resumingJournal,
-            excludeNonLiveVideos: excludeNonLiveVideos
+            excludeNonLiveVideos: excludeNonLiveVideos,
+            extraDestRoots: job.extraDestRoots,
+            hashAlgorithm: job.hashAlgorithm,
+            maxVerifyRetries: 3
         ) { [weak self] prog in
             DispatchQueue.main.async {
                 let effectiveStage: JobStatus = (prog.stage == .done && wants709Export) ? .committing : prog.stage
                 let stageStr: String
                 switch prog.stage {
                 case .copying:
-                    stageStr = "拷贝中：\(prog.copiedCount)/\(prog.totalFiles) · \(prog.message)"
+                    let spd = prog.totalSpeedMBps > 0.1 ? String(format: " · %.0f MB/s", prog.totalSpeedMBps) : ""
+                    stageStr = "拷贝中：\(prog.copiedCount)/\(prog.totalFiles)\(spd)"
                 case .verifying:
-                    stageStr = "MD5 校验中：\(prog.verifiedCount)/\(prog.totalFiles)"
+                    stageStr = "\(job.hashAlgorithm.shortName) 校验中：\(prog.verifiedCount)/\(prog.totalFiles)"
                 case .generating:
                     stageStr = "生成实况照片：\(prog.liveCompleted)/\(prog.liveTotal)"
                 case .committing:
@@ -1311,6 +1556,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
                     self?.appState?.verifiedCount = prog.verifiedCount
                     self?.appState?.liveCompleted = prog.liveCompleted
                     self?.appState?.liveTotal = prog.liveTotal
+                    self?.appState?.copyDestCount = prog.destCount
+                    self?.appState?.perDestProgress = prog.perDestProgress
+                    self?.appState?.perDestSpeedMBps = prog.perDestSpeedMBps
+                    self?.appState?.totalSpeedMBps = prog.totalSpeedMBps
+                    self?.appState?.copyRetryCount = prog.retryCount
                     self?.appState?.statusMessage = stageStr
                 }
             }
@@ -1343,6 +1593,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
                 inputColorOverride: job.videoColorOverride,
                 reservedFolderNames: &reservedNamesInSession,
                 runner: tcRunner,
+                localSourceOverrides: outcome.copiedFileURLMap,
+                maxParallelClips: 2,
                 isCancelledCheck: { [weak self] in
                     guard let self = self else { return true }
                     self.importRestoreLock.lock()
@@ -1419,15 +1671,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
 
         if outcome.status != .interrupted {
             HistoryStore.shared.append(TaskHistoryEntry(
+                jobId: outcome.jobId,
                 timestamp: Date(),
                 deviceName: job.scan.effectiveDisplayName,
                 note: job.note,
                 resultText: resultText,
                 status: outcome.status
             ))
+
+            let reportRec = OffloadReportRecord(
+                jobId: outcome.jobId,
+                createdAt: jobCreatedAt,
+                completedAt: Date(),
+                durationSeconds: outcome.durationSeconds,
+                deviceName: job.scan.effectiveDisplayName,
+                volumeName: job.scan.volumeName,
+                note: job.note,
+                status: outcome.status,
+                destinationPaths: outcome.destinationRoots.isEmpty ? ([job.destRoot.path] + job.extraDestRoots.map(\.path)) : outcome.destinationRoots,
+                committedFolders: (outcome.committedFolders + outcome.extraCommittedFolders).map(\.path),
+                totalFiles: outcome.totalCopiedFiles,
+                verifiedFiles: outcome.status == .done ? outcome.totalCopiedFiles : 0,
+                totalBytes: outcome.totalBytes,
+                averageSpeedMBps: outcome.averageSpeedMBps,
+                hashAlgorithm: outcome.hashAlgorithm,
+                retryCount: outcome.retryCount,
+                liveGeneratedCount: outcome.liveGeneratedCount,
+                rec709ExportedCount: transcodeDoneCount,
+                fileSummaries: outcome.fileSummaries
+            )
+            OffloadReportStore.shared.append(reportRec)
         }
 
         let interruptedList = JournalStore.listInterruptedJobs()
+        let latestReports = OffloadReportStore.shared.allRecords()
 
         DispatchQueue.main.async {
             self.pendingJobCount = max(0, self.pendingJobCount - 1)
@@ -1444,6 +1721,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
                 }
                 self.appState?.currentStage = outcome.status
                 self.appState?.history = HistoryStore.shared.recent()
+                self.appState?.reportRecords = latestReports
                 self.appState?.resumableJobs = interruptedList
                 self.appState?.statusMessage = outcome.status == .done
                     ? "完成：\(resultText)"

@@ -1,110 +1,179 @@
 import SwiftUI
+import AppKit
 import UniformTypeIdentifiers
 import DITCore
 
 struct TranscodeView: View {
     @ObservedObject var state: AppState
     @State private var isDropTargeted = false
-
-    private let windowBg = BraunTheme.windowBg
-    private let dividerLine = BraunTheme.borderLight
-    private let slotFill = BraunTheme.slotFill
-    private let cardFill = BraunTheme.cardFill
-    private let textPrimary = BraunTheme.textPrimary
-    private let textSecondary = BraunTheme.textSecondary
-    private let braunOrange = BraunTheme.braunOrange
-    private let statusGreen = BraunTheme.statusGreen
-    private let alertRed = BraunTheme.alertRed
+    @State private var thumbCache: [String: NSImage] = [:]
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            queueColumn
-                .padding(20)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        VStack(spacing: 14) {
+            scenarioDeckRow
 
-            Rectangle()
-                .fill(dividerLine)
-                .frame(width: 1)
-                .padding(.vertical, 16)
+            HStack(alignment: .top, spacing: 16) {
+                queueCard
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            settingsColumn
-                .padding(20)
-                .frame(width: 432)
-                .frame(maxHeight: .infinity, alignment: .top)
+                inspectorColumn
+                    .frame(width: 452)
+                    .frame(maxHeight: .infinity)
+            }
+            .frame(maxHeight: .infinity)
+
+            bottomThroughputBar
+        }
+        .padding(20)
+    }
+
+    // MARK: - Top Row: 3 Scenario Deck Cards (Proxy / Archive / Delivery)
+
+    private var scenarioDeckRow: some View {
+        HStack(spacing: 14) {
+            scenarioCard(
+                scenario: .proxy,
+                en: "Proxy",
+                spec: "ProRes Proxy · 1080p · 离线剪辑",
+                icon: "film"
+            )
+            scenarioCard(
+                scenario: .archive,
+                en: "Archive",
+                spec: "ProRes 422 HQ · 原分辨率 · 母版归档",
+                icon: "archivebox"
+            )
+            scenarioCard(
+                scenario: .delivery,
+                en: "Delivery",
+                spec: "HEVC 10-bit · Rec.709 · 甲方审片",
+                icon: "paperplane"
+            )
         }
     }
 
-    // MARK: - Left Column: Video Queue
+    private func scenarioCard(scenario: TranscodeScenario, en: String, spec: String, icon: String) -> some View {
+        let active = (state.transcodeOptions.scenario == scenario)
+        return Button(action: {
+            guard !state.isTranscoding else { return }
+            withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.82)) {
+                state.selectTranscodeScenario(scenario)
+            }
+        }) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(active ? LinenTheme.clay : LinenTheme.ink2)
+                    .frame(width: 38, height: 38)
+                    .background(active ? LinenTheme.claySoft : LinenTheme.sunken.opacity(0.75))
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-    private var queueColumn: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text("待还原转码视频队列")
-                    .font(DITFont.semibold(14))
-                    .foregroundColor(textPrimary)
-
-                Spacer()
-
-                NanoButton("添加视频", systemImage: "plus", variant: .secondary, isEnabled: !state.isTranscoding) {
-                    state.onAddTranscodeFiles?()
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(scenario.displayName)
+                            .font(DITFont.semibold(13.5))
+                            .foregroundColor(LinenTheme.ink)
+                        Text(en.uppercased())
+                            .font(DITFont.medium(9.5))
+                            .tracking(1.1)
+                            .foregroundColor(LinenTheme.ink3)
+                    }
+                    Text(spec)
+                        .font(DITFont.regular(11.5))
+                        .foregroundColor(LinenTheme.ink2)
+                        .lineLimit(1)
                 }
-                NanoButton("添加文件夹", systemImage: "folder.badge.plus", variant: .secondary, isEnabled: !state.isTranscoding) {
-                    state.onAddTranscodeFolder?()
+
+                Spacer(minLength: 4)
+
+                if active {
+                    Circle()
+                        .fill(LinenTheme.clay)
+                        .frame(width: 8, height: 8)
                 }
-                NanoButton("清空", variant: .secondary, isEnabled: !state.isTranscoding && !state.transcodeItems.isEmpty) {
-                    state.onClearTranscodeItems?()
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity)
+            .linenGlassCard(
+                cornerRadius: 14,
+                borderColor: active ? LinenTheme.clay.opacity(0.65) : nil,
+                borderWidth: active ? 1.5 : 1.0,
+                maxTilt: 6.5,
+                isSnapshotPreview: state.isSnapshotPreview
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(state.isTranscoding)
+    }
+
+    // MARK: - Left Column: Visual Media Queue with 16:9 Thumbnails & Color Flow Tags
+
+    private var queueCard: some View {
+        let totalBytes = state.transcodeItems.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            LinenSectionHeader("素材队列", en: "Queue") {
+                HStack(spacing: 6) {
+                    NanoButton("添加", systemImage: "plus", variant: .secondary, isEnabled: !state.isTranscoding) {
+                        state.onAddTranscodeFiles?()
+                    }
+                    NanoButton("文件夹", systemImage: "folder.badge.plus", variant: .secondary, isEnabled: !state.isTranscoding) {
+                        state.onAddTranscodeFolder?()
+                    }
+                    if !state.transcodeItems.isEmpty {
+                        NanoButton("清空", variant: .secondary, isEnabled: !state.isTranscoding) {
+                            state.onClearTranscodeItems?()
+                        }
+                    }
                 }
             }
 
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(slotFill)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(
-                                isDropTargeted ? braunOrange : Color(red: 0.80, green: 0.785, blue: 0.75),
-                                style: state.transcodeItems.isEmpty
-                                    ? StrokeStyle(lineWidth: 1.5, dash: [6, 5])
-                                    : StrokeStyle(lineWidth: 1)
-                            )
-                    )
-
                 if state.transcodeItems.isEmpty {
                     VStack(spacing: 10) {
                         ZStack {
                             Circle()
-                                .fill(cardFill)
-                                .frame(width: 54, height: 54)
-                                .shadow(color: Color.black.opacity(0.06), radius: 4, y: 2)
+                                .fill(LinenTheme.surface)
+                                .frame(width: 52, height: 52)
+                                .shadow(color: LinenTheme.shadow.opacity(0.08), radius: 6, y: 3)
                             Image(systemName: "film.stack")
-                                .font(.system(size: 22, weight: .medium))
-                                .foregroundColor(braunOrange)
+                                .font(.system(size: 21, weight: .medium))
+                                .foregroundColor(LinenTheme.clay)
                         }
-                        Text("拖拽需要格式转码或技术还原的视频到此")
-                            .font(DITFont.medium(14))
-                            .foregroundColor(textPrimary)
-                        Text("专注 ProRes / DNxHR / H.265 编码与 Log → Rec.709 / 中间片色彩空间转换 (CST)")
+                        Text("拖拽需要格式转码或色彩还原的视频到此")
+                            .font(DITFont.semibold(13.5))
+                            .foregroundColor(LinenTheme.ink)
+                        Text("专注 ProRes 全系 / H.265 10-bit / DNxHR / AV1 与全厂商 Log → Rec.709 还原")
                             .font(DITFont.regular(11.5))
-                            .foregroundColor(textSecondary)
+                            .foregroundColor(LinenTheme.ink2)
                             .multilineTextAlignment(.center)
                     }
                     .padding(24)
-                } else if state.isSnapshotPreview || state.transcodeItems.count <= 5 {
-                    VStack(spacing: 8) {
-                        ForEach(state.transcodeItems.prefix(5)) { item in
-                            queueRow(item)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(LinenTheme.sunken.opacity(0.45))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                isDropTargeted ? LinenTheme.clay : LinenTheme.line,
+                                style: StrokeStyle(lineWidth: 1.3, dash: [5, 4])
+                            )
+                    )
+                } else if state.isSnapshotPreview || state.transcodeItems.count <= 4 {
+                    VStack(spacing: 9) {
+                        ForEach(state.transcodeItems.prefix(4)) { item in
+                            clipRow(item)
                         }
                         Spacer(minLength: 0)
                     }
-                    .padding(12)
                 } else {
                     ScrollView {
-                        VStack(spacing: 8) {
+                        LazyVStack(spacing: 9) {
                             ForEach(state.transcodeItems) { item in
-                                queueRow(item)
+                                clipRow(item)
                             }
                         }
-                        .padding(12)
                     }
                 }
             }
@@ -118,19 +187,36 @@ struct TranscodeView: View {
                     }
                 }
             )
+
+            if !state.transcodeItems.isEmpty {
+                HStack {
+                    Text("共 \(state.transcodeItems.count) 段素材 · 总计 \(formatBytes(totalBytes))")
+                        .font(DITFont.num(11.5, weight: .regular))
+                        .foregroundColor(LinenTheme.ink3)
+                    Spacer()
+                    Text(state.transcodeOptions.grading.enableCST ? "已启用色彩空间转换" : "原片色彩直通")
+                        .font(DITFont.regular(11))
+                        .foregroundColor(state.transcodeOptions.grading.enableCST ? LinenTheme.sageText : LinenTheme.ink3)
+                }
+            }
         }
+        .padding(16)
+        .linenGlassCard(
+            cornerRadius: 16,
+            borderColor: isDropTargeted ? LinenTheme.clay : nil,
+            maxTilt: 4.0,
+            isSnapshotPreview: state.isSnapshotPreview
+        )
     }
 
-    private func queueRow(_ item: TranscodeQueueItem) -> some View {
+    private func clipRow(_ item: TranscodeQueueItem) -> some View {
         let sizeStr = formatBytes(item.fileSizeBytes)
-        let dotColor: Color = {
-            switch item.status {
-            case .done: return statusGreen
-            case .running: return braunOrange
-            case .failed: return alertRed
-            case .cancelled, .pending: return Color(red: 0.68, green: 0.67, blue: 0.64)
-            }
-        }()
+        let cstOn = state.transcodeOptions.grading.enableCST
+        let srcBadge = state.transcodeOptions.grading.inputSpace.shortBadge
+        let dstBadge = state.transcodeOptions.grading.advancedOutputEnabled
+            ? state.transcodeOptions.grading.outputSpace.shortBadge
+            : "Rec.709"
+
         let statusText: String = {
             switch item.status {
             case .pending: return "等待中"
@@ -141,123 +227,122 @@ struct TranscodeView: View {
             }
         }()
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 8, height: 8)
+        return HStack(spacing: 12) {
+            clipThumbnailView(for: item.sourceURL, isLog: cstOn)
+                .frame(width: 96, height: 54)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(LinenTheme.hair, lineWidth: 1)
+                )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.fileName)
-                        .font(DITFont.medium(13))
-                        .foregroundColor(textPrimary)
-                        .lineLimit(1)
-                    Text("\(sizeStr) · \(statusText)")
-                        .font(DITFont.regular(11))
-                        .foregroundColor(item.status == .failed ? alertRed : textSecondary)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                if !state.isTranscoding {
-                    Button(action: {
-                        state.onRemoveTranscodeItem?(item.id)
-                    }) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(textSecondary)
-                            .padding(5)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            if item.status == .running || item.status == .done {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color(red: 0.89, green: 0.88, blue: 0.86))
-                        Capsule()
-                            .fill(item.status == .done ? statusGreen : braunOrange)
-                            .frame(width: max(8, geo.size.width * CGFloat(item.status == .done ? 1.0 : item.progress)))
-                    }
-                }
-                .frame(height: 5)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .ceramicCard(cornerRadius: 9)
-    }
-
-    // MARK: - Right Column: Technical Transcode & CST Restoration Controls
-
-    private var settingsColumn: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            engineStatusCard
-            parametersPanel
-            progressPanel
-            Spacer(minLength: 0)
-            actionButtons
-        }
-    }
-
-    private var engineStatusCard: some View {
-        let hbReady = (state.handBrakeVersion != nil)
-        return HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(braunOrange.opacity(0.12))
-                    .frame(width: 32, height: 32)
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(braunOrange)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Apple ProRes GPU + \(state.handBrakeVersion ?? "HandBrakeCLI")")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.fileName)
                     .font(DITFont.semibold(12.5))
-                    .foregroundColor(textPrimary)
+                    .foregroundColor(LinenTheme.ink)
                     .lineLimit(1)
-                Text(HardwareAccelerator.shared.capabilities.detailSummary)
-                    .font(DITFont.regular(10.5))
-                    .foregroundColor(textSecondary)
+
+                Text("\(sizeStr) · \(statusText)")
+                    .font(DITFont.num(11, weight: .regular))
+                    .foregroundColor(item.status == .failed ? LinenTheme.roseText : LinenTheme.ink3)
                     .lineLimit(1)
+
+                if item.status == .running || item.status == .done {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(LinenTheme.sunken)
+                            Capsule()
+                                .fill(item.status == .done ? LinenTheme.sage : LinenTheme.clay)
+                                .frame(width: max(8, geo.size.width * CGFloat(item.status == .done ? 1.0 : item.progress)))
+                        }
+                    }
+                    .frame(width: 170, height: 3.5)
+                }
             }
 
-            Spacer()
+            Spacer(minLength: 6)
 
-            Circle()
-                .fill((state.transcodeOptions.codecPreset.isProRes || hbReady) ? statusGreen : alertRed)
-                .frame(width: 8, height: 8)
+            HStack(spacing: 5) {
+                if cstOn {
+                    LinenChip(text: srcBadge, fg: LinenTheme.ochreText, bg: LinenTheme.ochreSoft)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(LinenTheme.ink3)
+                    LinenChip(text: dstBadge, fg: LinenTheme.sageText, bg: LinenTheme.sageSoft)
+                } else {
+                    LinenChip(text: "直通", fg: LinenTheme.ink2, bg: LinenTheme.sunken)
+                }
+            }
+
+            if !state.isTranscoding {
+                Button(action: {
+                    state.onRemoveTranscodeItem?(item.id)
+                }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(LinenTheme.ink3)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .padding(10)
-        .ceramicCard(cornerRadius: 10)
+        .padding(8)
+        .background(item.status == .running ? LinenTheme.canvas.opacity(0.75) : LinenTheme.canvas.opacity(0.38))
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .task(id: item.sourceURL.path) {
+            await loadThumbnailIfNeeded(for: item.sourceURL)
+        }
     }
 
-    private var parametersPanel: some View {
-        let categoryPresets = TranscodeCodecPreset.presets(in: state.selectedTranscodeCategory)
-        let codecOptions = categoryPresets.map {
-            BraunDropdownOption(value: $0, title: $0.displayName, badge: $0.defaultContainer.displayName)
+    @ViewBuilder
+    private func clipThumbnailView(for url: URL, isLog: Bool) -> some View {
+        if let thumb = thumbCache[url.path] {
+            Image(nsImage: thumb)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+        } else if let sample = DITAssets.image(named: "lut_sample_photo") {
+            Image(nsImage: sample)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .saturation(isLog ? 0.45 : 0.9)
+                .contrast(isLog ? 0.72 : 1.0)
+        } else {
+            LinenTheme.sunken
         }
+    }
 
-        let allowedContainers = state.transcodeOptions.codecPreset.supportedContainers
-        let resolutionOptions = TranscodeResolutionCap.allCases.map {
-            BraunDropdownOption(value: $0, title: $0.displayName)
+    private func loadThumbnailIfNeeded(for url: URL) async {
+        guard !state.isSnapshotPreview, thumbCache[url.path] == nil else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let cg = await Task.detached(priority: .utility) {
+            PhotoLUTProcessor.loadPreviewBaseCGImage(sourceURL: url, isVideo: true, maxDimension: 220)
+        }.value
+        thumbCache[url.path] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
+    // MARK: - Right Column: Color Science Card + Codec 2x2 Card
+
+    private var inspectorColumn: some View {
+        VStack(spacing: 14) {
+            colorScienceCard
+            codecCard
         }
+    }
 
-        // CST Input Sections (nil = keep original color, non-nil = vendor Log profiles)
+    private var colorScienceCard: some View {
         let inputColorSelection: ColorSpaceProfile? = state.transcodeOptions.grading.enableCST
             ? state.transcodeOptions.grading.inputSpace
             : nil
-        let inputColorLabel = inputColorSelection?.displayName ?? "保持原片色彩 (不转换)"
+        let inputColorLabel = inputColorSelection?.shortBadge ?? "保持原片色彩"
 
         var cstInputSections: [BraunDropdownSection<ColorSpaceProfile?>] = [
             BraunDropdownSection(
                 id: "bypass",
                 title: "不转换",
                 options: [
-                    BraunDropdownOption<ColorSpaceProfile?>(value: nil, title: "保持原片色彩 (仅转封装/编码)")
+                    BraunDropdownOption<ColorSpaceProfile?>(value: nil, title: "保持原片色彩（仅转编码/封装）")
                 ]
             )
         ]
@@ -278,62 +363,90 @@ struct TranscodeView: View {
             BraunDropdownOption(value: $0, title: $0.displayName, badge: $0.shortBadge)
         }
 
-        return VStack(alignment: .leading, spacing: 10) {
-            // 1. Codec Category Tray
-            BraunSegmentedControl(
-                items: TranscodeCategory.allCases.map { BraunSegmentItem(value: $0, title: $0.displayName) },
-                selection: state.selectedTranscodeCategory,
-                style: .equalWidthTray,
-                isDisabled: state.isTranscoding
-            ) { cat in
-                state.selectTranscodeCategory(cat)
-            }
-
-            // 2. Target Codec Dropdown
-            formRow(title: "目标编码") {
-                BraunDropdown(
-                    displayValue: state.transcodeOptions.codecPreset.displayName,
-                    selection: state.transcodeOptions.codecPreset,
-                    options: codecOptions,
-                    style: .formField,
-                    isDisabled: state.isTranscoding,
-                    isSnapshotPreview: state.isSnapshotPreview,
-                    popoverWidth: 315
-                ) { preset in
-                    state.selectTranscodeCodec(preset)
-                }
-            }
-
-            // 3. Technical Color Space Restoration (CST only — zero LUT clutter)
-            formRow(title: "输入色彩") {
-                BraunDropdown(
-                    displayValue: inputColorLabel,
-                    selection: inputColorSelection,
-                    sections: cstInputSections,
-                    style: .formField,
-                    isDisabled: state.isTranscoding,
-                    isSnapshotPreview: state.isSnapshotPreview,
-                    popoverWidth: 315
-                ) { picked in
-                    if let prof = picked {
-                        state.transcodeOptions.grading.enableCST = true
-                        state.transcodeOptions.grading.inputSpace = prof
-                    } else {
-                        state.transcodeOptions.grading.enableCST = false
+        return VStack(alignment: .leading, spacing: 11) {
+            LinenSectionHeader("色彩还原", en: "Color") {
+                BraunCheckToggle(
+                    title: "进阶",
+                    isOn: state.transcodeOptions.grading.advancedOutputEnabled,
+                    isDisabled: state.isTranscoding || !state.transcodeOptions.grading.enableCST
+                ) {
+                    state.transcodeOptions.grading.advancedOutputEnabled.toggle()
+                    if state.transcodeOptions.grading.advancedOutputEnabled &&
+                        state.transcodeOptions.grading.outputSpace == .rec709 {
+                        state.transcodeOptions.grading.outputSpace = .redLog3G10
                     }
                 }
             }
 
-            if state.transcodeOptions.grading.enableCST {
-                HStack(spacing: 8) {
-                    Text("输出空间")
-                        .font(DITFont.medium(12))
-                        .foregroundColor(textSecondary)
-                        .frame(width: 82, alignment: .leading)
+            HStack(spacing: 9) {
+                // Input Node
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("输入曲线")
+                            .font(DITFont.medium(10.5))
+                            .foregroundColor(LinenTheme.ink3)
+                        Spacer()
+                        LinenChip(
+                            text: state.transcodeOptions.grading.enableCST ? "Log 还原" : "原色彩",
+                            fg: state.transcodeOptions.grading.enableCST ? LinenTheme.ochreText : LinenTheme.ink2,
+                            bg: state.transcodeOptions.grading.enableCST ? LinenTheme.ochreSoft : LinenTheme.sunken
+                        )
+                    }
+                    BraunDropdown(
+                        displayValue: inputColorLabel,
+                        selection: inputColorSelection,
+                        sections: cstInputSections,
+                        style: .formField,
+                        isDisabled: state.isTranscoding,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 310
+                    ) { picked in
+                        if let prof = picked {
+                            state.transcodeOptions.grading.enableCST = true
+                            state.transcodeOptions.grading.inputSpace = prof
+                        } else {
+                            state.transcodeOptions.grading.enableCST = false
+                            state.transcodeOptions.grading.advancedOutputEnabled = false
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LinenTheme.canvas.opacity(0.68))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-                    if state.transcodeOptions.grading.advancedOutputEnabled {
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(LinenTheme.ink3)
+
+                // Output Node
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("目标空间")
+                            .font(DITFont.medium(10.5))
+                            .foregroundColor(LinenTheme.ink3)
+                        Spacer()
+                        LinenChip(
+                            text: state.transcodeOptions.grading.advancedOutputEnabled ? "进阶" : "标准",
+                            fg: LinenTheme.sageText,
+                            bg: LinenTheme.sageSoft
+                        )
+                    }
+
+                    if !state.transcodeOptions.grading.enableCST {
+                        HStack {
+                            Text("原色彩直通")
+                                .font(DITFont.medium(12))
+                                .foregroundColor(LinenTheme.ink2)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 11)
+                        .frame(height: 32)
+                        .background(LinenTheme.sunken.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    } else if state.transcodeOptions.grading.advancedOutputEnabled {
                         BraunDropdown(
-                            displayValue: state.transcodeOptions.grading.outputSpace.displayName,
+                            displayValue: state.transcodeOptions.grading.outputSpace.shortBadge,
                             selection: state.transcodeOptions.grading.outputSpace,
                             options: advOutputOptions,
                             style: .formField,
@@ -345,204 +458,295 @@ struct TranscodeView: View {
                         }
                     } else {
                         HStack(spacing: 5) {
-                            Circle().fill(statusGreen).frame(width: 6, height: 6)
-                            Text("Rec.709 (标准监看还原)")
-                                .font(DITFont.medium(11.5))
-                                .foregroundColor(textPrimary)
+                            Circle().fill(LinenTheme.sage).frame(width: 6, height: 6)
+                            Text("Rec.709 · Gamma 2.4")
+                                .font(DITFont.semibold(12))
+                                .foregroundColor(LinenTheme.ink)
                                 .lineLimit(1)
                             Spacer()
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(cardFill)
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
+                        .padding(.horizontal, 11)
+                        .frame(height: 32)
+                        .background(LinenTheme.sunken.opacity(0.65))
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LinenTheme.canvas.opacity(0.68))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+        }
+        .padding(15)
+        .linenGlassCard(
+            cornerRadius: 16,
+            maxTilt: 5.0,
+            isSnapshotPreview: state.isSnapshotPreview
+        )
+    }
+
+    private var codecCard: some View {
+        let categoryPresets = TranscodeCodecPreset.presets(in: state.selectedTranscodeCategory)
+        let codecOptions = categoryPresets.map {
+            BraunDropdownOption(value: $0, title: $0.displayName, badge: $0.defaultContainer.displayName)
+        }
+        let containerOptions = state.transcodeOptions.codecPreset.supportedContainers.map {
+            BraunDropdownOption(value: $0, title: ".\($0.fileExtension) (\($0.displayName))")
+        }
+        let resolutionOptions = TranscodeResolutionCap.allCases.map {
+            BraunDropdownOption(value: $0, title: $0.displayName)
+        }
+        let fpsOptions = TranscodeFrameRateCap.allCases.map {
+            BraunDropdownOption(value: $0, title: $0.displayName)
+        }
+        let audioOptions = TranscodeAudioPreset.allCases.map {
+            BraunDropdownOption(value: $0, title: $0.displayName)
+        }
+        let bitrateChoices: [(Int?, String)] = [(nil, "RF 自动"), (10, "10M"), (18, "18M"), (30, "30M"), (50, "50M")]
+
+        return VStack(alignment: .leading, spacing: 11) {
+            LinenSectionHeader("编码", en: "Codec")
+
+            BraunSegmentedControl(
+                items: TranscodeCategory.allCases.map { BraunSegmentItem(value: $0, title: $0.displayName) },
+                selection: state.selectedTranscodeCategory,
+                style: .equalWidthTray,
+                isDisabled: state.isTranscoding
+            ) { cat in
+                state.selectTranscodeCategory(cat)
+            }
+
+            // 2x2 Spec Grid
+            HStack(spacing: 10) {
+                labeledField("编码器") {
+                    BraunDropdown(
+                        displayValue: state.transcodeOptions.codecPreset.shortBadge,
+                        selection: state.transcodeOptions.codecPreset,
+                        options: codecOptions,
+                        style: .formField,
+                        isDisabled: state.isTranscoding,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 315
+                    ) { preset in
+                        state.selectTranscodeCodec(preset)
+                    }
+                }
+
+                labeledField("封装") {
+                    BraunDropdown(
+                        displayValue: ".\(state.transcodeOptions.format.fileExtension)",
+                        selection: state.transcodeOptions.format,
+                        options: containerOptions,
+                        style: .formField,
+                        isDisabled: state.isTranscoding || containerOptions.count <= 1,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 170
+                    ) { fmt in
+                        state.transcodeOptions.format = fmt
+                    }
+                }
+                .frame(width: 132)
+            }
+
+            HStack(spacing: 10) {
+                labeledField("分辨率") {
+                    BraunDropdown(
+                        displayValue: state.transcodeOptions.maxResolution.displayName,
+                        selection: state.transcodeOptions.maxResolution,
+                        options: resolutionOptions,
+                        style: .formField,
+                        isDisabled: state.isTranscoding,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 220
+                    ) { cap in
+                        state.transcodeOptions.maxResolution = cap
+                    }
+                }
+
+                labeledField("帧率") {
+                    BraunDropdown(
+                        displayValue: state.transcodeOptions.targetFPS.displayName,
+                        selection: state.transcodeOptions.targetFPS,
+                        options: fpsOptions,
+                        style: .formField,
+                        isDisabled: state.isTranscoding,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 140
+                    ) { fps in
+                        state.transcodeOptions.targetFPS = fps
+                    }
+                }
+                .frame(width: 106)
+
+                labeledField("音频") {
+                    BraunDropdown(
+                        displayValue: state.transcodeOptions.audioPreset.displayName,
+                        selection: state.transcodeOptions.audioPreset,
+                        options: audioOptions,
+                        style: .formField,
+                        isDisabled: state.isTranscoding,
+                        isSnapshotPreview: state.isSnapshotPreview,
+                        popoverWidth: 145
+                    ) { aud in
+                        state.transcodeOptions.audioPreset = aud
+                    }
+                }
+                .frame(width: 112)
+            }
+
+            // Bitrate / Quality control
+            if state.transcodeOptions.codecPreset.usesQualityRF {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("码率")
+                            .font(DITFont.medium(10.5))
+                            .foregroundColor(LinenTheme.ink3)
+                        Spacer()
+                        Text(
+                            state.transcodeOptions.targetBitrateMbps.map { "\($0) Mbps" }
+                                ?? "恒定画质 RF \(state.transcodeOptions.qualityRF)"
+                        )
+                        .font(DITFont.num(11.5, weight: .semibold))
+                        .foregroundColor(LinenTheme.ink)
                     }
 
-                    BraunCheckToggle(
-                        title: "进阶",
-                        isOn: state.transcodeOptions.grading.advancedOutputEnabled,
+                    BraunSegmentedControl(
+                        items: bitrateChoices.map { BraunSegmentItem(value: $0.0, title: $0.1) },
+                        selection: state.transcodeOptions.targetBitrateMbps,
+                        style: .equalWidthTray,
                         isDisabled: state.isTranscoding
-                    ) {
-                        state.transcodeOptions.grading.advancedOutputEnabled.toggle()
-                        if state.transcodeOptions.grading.advancedOutputEnabled &&
-                            state.transcodeOptions.grading.outputSpace == .rec709 {
-                            state.transcodeOptions.grading.outputSpace = .redLog3G10
+                    ) { mbps in
+                        state.transcodeOptions.targetBitrateMbps = mbps
+                    }
+
+                    if state.transcodeOptions.targetBitrateMbps == nil {
+                        BraunSegmentedControl(
+                            items: [18, 20, 22, 24, 26].map { BraunSegmentItem(value: $0, title: "RF \($0)") },
+                            selection: state.transcodeOptions.qualityRF,
+                            style: .equalWidthTray,
+                            isDisabled: state.isTranscoding
+                        ) { rf in
+                            state.transcodeOptions.qualityRF = rf
                         }
                     }
                 }
             } else {
                 HStack(spacing: 6) {
-                    Circle().fill(Color(red: 0.72, green: 0.71, blue: 0.68)).frame(width: 6, height: 6)
-                    Text("需要风格调色请前往左侧「风格染色」；此页仅做格式与技术色彩还原")
-                        .font(DITFont.regular(10.5))
-                        .foregroundColor(textSecondary)
-                        .lineLimit(1)
-                    Spacer()
-                }
-            }
-
-            // 4. Container + Resolution Row
-            HStack(spacing: 8) {
-                Text("封装 / 分辨率")
-                    .font(DITFont.medium(12))
-                    .foregroundColor(textSecondary)
-                    .frame(width: 82, alignment: .leading)
-
-                BraunSegmentedControl(
-                    items: allowedContainers.map { BraunSegmentItem(value: $0, title: $0.displayName) },
-                    selection: state.transcodeOptions.format,
-                    style: .compactPills,
-                    isDisabled: state.isTranscoding
-                ) { container in
-                    state.transcodeOptions.format = container
-                }
-
-                Spacer(minLength: 4)
-
-                BraunDropdown(
-                    displayValue: state.transcodeOptions.maxResolution.displayName,
-                    selection: state.transcodeOptions.maxResolution,
-                    options: resolutionOptions,
-                    style: .formField,
-                    isDisabled: state.isTranscoding,
-                    isSnapshotPreview: state.isSnapshotPreview,
-                    popoverWidth: 215
-                ) { cap in
-                    state.transcodeOptions.maxResolution = cap
-                }
-            }
-
-            // 5. Conditional Quality Control
-            if state.transcodeOptions.codecPreset.usesQualityRF {
-                HStack {
-                    Text("画质 RF")
-                        .font(DITFont.medium(12))
-                        .foregroundColor(textSecondary)
-                        .frame(width: 82, alignment: .leading)
-
-                    BraunSegmentedControl(
-                        items: [18, 20, 22, 24, 26].map { BraunSegmentItem(value: $0, title: "RF \($0)") },
-                        selection: state.transcodeOptions.qualityRF,
-                        style: .compactPills,
-                        isDisabled: state.isTranscoding
-                    ) { rf in
-                        state.transcodeOptions.qualityRF = rf
-                    }
-                    Spacer()
-                }
-            } else {
-                HStack(spacing: 6) {
-                    Circle().fill(statusGreen).frame(width: 6, height: 6)
+                    Circle().fill(LinenTheme.sage).frame(width: 6, height: 6)
                     Text(state.transcodeOptions.codecPreset.qualityDescription)
-                        .font(DITFont.regular(10.5))
-                        .foregroundColor(textSecondary)
+                        .font(DITFont.regular(11))
+                        .foregroundColor(LinenTheme.ink2)
                         .lineLimit(1)
                     Spacer()
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(LinenTheme.canvas.opacity(0.65))
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
 
-            // 6. Output Dir
-            HStack(spacing: 8) {
-                Text("导出目录")
-                    .font(DITFont.medium(12))
-                    .foregroundColor(textSecondary)
-                Text(state.isSnapshotPreview ? "~/Desktop/DIT-Transcode" : state.transcodeOptions.outputDir.path)
-                    .font(DITFont.regular(11))
-                    .foregroundColor(textPrimary)
+            Spacer(minLength: 0)
+        }
+        .padding(15)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .linenGlassCard(
+            cornerRadius: 16,
+            maxTilt: 4.5,
+            isSnapshotPreview: state.isSnapshotPreview
+        )
+    }
+
+    private func labeledField<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(DITFont.medium(10.5))
+                .foregroundColor(LinenTheme.ink3)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Bottom Bar: Warm Frosted Oat Throughput Strip + Output Folder + Start CTA
+
+    private var bottomThroughputBar: some View {
+        let outFolderName = state.isSnapshotPreview
+            ? "DIT-Transcode"
+            : state.transcodeOptions.outputDir.lastPathComponent
+        let engineLabel = state.transcodeOptions.codecPreset.supportsNativeColorPass
+            ? "VideoToolbox 硬件编码 · 双路并行"
+            : (state.handBrakeVersion ?? "HandBrakeCLI 引擎")
+
+        return HStack(spacing: 14) {
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 12))
+                .foregroundColor(LinenTheme.clay)
+
+            Text(engineLabel)
+                .font(DITFont.medium(12.5))
+                .foregroundColor(LinenTheme.ink)
+                .lineLimit(1)
+
+            Rectangle()
+                .fill(LinenTheme.line)
+                .frame(width: 1, height: 15)
+
+            if let fps = state.transcodeFPS {
+                Text(String(format: "%.0f fps", fps))
+                    .font(DITFont.num(12.5, weight: .semibold))
+                    .foregroundColor(LinenTheme.ink)
+            }
+
+            Text(String(format: "总进度 %.0f%%", state.transcodeOverallProgress * 100))
+                .font(DITFont.num(12, weight: .medium))
+                .foregroundColor(state.isTranscoding ? LinenTheme.clay : LinenTheme.ink2)
+
+            if let eta = state.transcodeETA {
+                Text("剩余 \(eta)")
+                    .font(DITFont.num(12, weight: .regular))
+                    .foregroundColor(LinenTheme.ink2)
+            } else {
+                Text(state.transcodeOverallText)
+                    .font(DITFont.regular(11.5))
+                    .foregroundColor(LinenTheme.ink2)
                     .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                NanoButton("更改", variant: .secondary, isEnabled: !state.isTranscoding) {
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 5) {
+                NanoButton("输出到 \(outFolderName)", systemImage: "folder", variant: .secondary, isEnabled: !state.isTranscoding) {
                     state.onPickTranscodeOutputDir?()
                 }
                 NanoButton("打开", variant: .secondary) {
                     state.onOpenTranscodeOutputDir?()
                 }
             }
-        }
-        .padding(13)
-        .recessedSlot(cornerRadius: 11)
-    }
 
-    private func formRow<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(DITFont.medium(12))
-                .foregroundColor(textSecondary)
-                .frame(width: 82, alignment: .leading)
-            content()
-        }
-    }
-
-    private var progressPanel: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text(state.transcodeOverallText)
-                    .font(DITFont.regular(11.5))
-                    .foregroundColor(textSecondary)
-                    .lineLimit(1)
-                Spacer()
-                Text(String(format: "%.0f%%", state.transcodeOverallProgress * 100))
-                    .font(DITFont.semibold(12))
-                    .foregroundColor(state.isTranscoding ? braunOrange : textPrimary)
-            }
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color(red: 0.88, green: 0.87, blue: 0.845))
-                    Capsule()
-                        .fill(braunOrange)
-                        .frame(width: max(state.transcodeOverallProgress > 0 ? 12 : 0, geo.size.width * CGFloat(state.transcodeOverallProgress)))
-                        .animation(.easeOut(duration: 0.2), value: state.transcodeOverallProgress)
-                }
-            }
-            .frame(height: 8)
-
-            if let fps = state.transcodeFPS {
-                HStack {
-                    Text(String(format: "实时速率：%.1f fps", fps))
-                        .font(DITFont.medium(11))
-                        .foregroundColor(textPrimary)
-                    Spacer()
-                    if let eta = state.transcodeETA {
-                        Text("预计剩余：\(eta)")
-                            .font(DITFont.regular(11))
-                            .foregroundColor(textSecondary)
-                    }
-                }
-            }
-        }
-        .padding(11)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(windowBg)
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(dividerLine, lineWidth: 1))
-        )
-    }
-
-    private var actionButtons: some View {
-        HStack {
-            Spacer()
             if state.isTranscoding {
                 NanoButton("停止转码", systemImage: "stop.fill", variant: .secondary, fullWidth: false) {
                     state.onCancelTranscode?()
                 }
-                .frame(width: 240)
             } else {
                 NanoButton(
-                    state.isTranscodeRerun ? "重新转码导出" : "开始转码还原",
+                    state.isTranscodeRerun ? "重新转码" : "开始转码",
                     systemImage: state.isTranscodeRerun ? "arrow.clockwise" : "play.fill",
                     variant: .primary,
                     isEnabled: state.canStartTranscode,
-                    fullWidth: true
+                    fullWidth: false
                 ) {
                     state.onStartTranscode?()
                 }
-                .frame(width: 268)
             }
-            Spacer()
         }
+        .padding(.horizontal, 18)
+        .frame(height: 58)
+        .linenGlassCard(
+            cornerRadius: 15,
+            tint: LinenTheme.sunken,
+            tintOpacity: 0.72,
+            enableTilt: false,
+            isSnapshotPreview: state.isSnapshotPreview
+        )
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {

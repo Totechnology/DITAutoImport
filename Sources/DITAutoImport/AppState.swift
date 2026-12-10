@@ -1,4 +1,6 @@
 import Foundation
+import AVFoundation
+import QuartzCore
 import SwiftUI
 import DITCore
 
@@ -16,16 +18,16 @@ enum AppTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .ditImport: return "导卡"
-        case .transcode: return "转码还原"
+        case .transcode: return "转码"
         case .lutStudio: return "LUT"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .ditImport: return "externaldrive.badge.checkmark"
+        case .ditImport: return "sdcard"
         case .transcode: return "film.stack"
-        case .lutStudio: return "paintpalette"
+        case .lutStudio: return "camera.filters"
         }
     }
 }
@@ -115,7 +117,12 @@ struct PhotoLUTQueueItem: Identifiable {
 @MainActor
 final class AppState: ObservableObject {
     var isSnapshotPreview: Bool = false
-    @Published var activeTab: AppTab = .ditImport
+    @Published var activeTab: AppTab = .ditImport {
+        didSet {
+            if isLivePreviewSelected { isLivePreviewSelected = false }
+            if isSettingsSelected { isSettingsSelected = false }
+        }
+    }
 
     // Shared Creative LUT Library Cache
     @Published var availableLUTs: [LUTItem] = LUTLibrary.shared.allLUTs()
@@ -129,12 +136,29 @@ final class AppState: ObservableObject {
 
     @Published var noteText: String = ""
     @Published var destURL: URL = DestinationBookmarkStore.defaultDesktopURL
+    @Published var extraDestURLs: [URL] = []
+    @Published var destinationPresets: [DestinationPreset] = DestinationPresetStore.shared.list()
+    @Published var activeDestinationPresetID: UUID? = nil
+    @Published var hashAlgorithm: HashAlgorithm = .md5
+    @Published var showSavePresetBar: Bool = false
+    @Published var newPresetName: String = ""
     @Published var lastSavedURL: URL?
+
+    // Report Sheet & Persistent Offload Reports
+    @Published var showReportSheet: Bool = false
+    @Published var reportRecords: [OffloadReportRecord] = OffloadReportStore.shared.allRecords()
+
+    // Live Circular Progress Gauge & Real-Time Speed Telemetry
+    @Published var copyDestCount: Int = 1
+    @Published var perDestProgress: [Double] = [0]
+    @Published var perDestSpeedMBps: [Double] = [0]
+    @Published var totalSpeedMBps: Double = 0
+    @Published var copyRetryCount: Int = 0
 
     // Tab 1: Modal Video Export Mode Confirmation (triggered when clicking "导入" if card contains videos)
     @Published var showImportModeSheet: Bool = false
     @Published var importVideoExportMode: VideoImportExportMode = .originalOnly
-    @Published var importTranscodeCodec: TranscodeCodecPreset = .prores422
+    @Published var importTranscodeCodec: TranscodeCodecPreset = .vtH265_10bit
     /// `nil` means auto-detect per card (`scan.detectedVideoColorSpace`); non-nil overrides input Log. Output is always Rec.709.
     @Published var importVideoColorOverride: ColorSpaceProfile? = nil
     @Published var isRestoringVideosOnImport: Bool = false
@@ -203,17 +227,61 @@ final class AppState: ObservableObject {
     @Published var videoDyeStatusText: String = "添加 MP4 / MOV / MXF 视频后即可套用 LUT 渲染导出"
     @Published var previewVideoURL: URL?
 
+    // Tab 4: Live Camera Preview + Real-Time Log -> Rec.709 CST
+    @Published var isLivePreviewSelected = false {
+        didSet {
+            guard oldValue != isLivePreviewSelected else { return }
+            if isLivePreviewSelected {
+                if isSettingsSelected { isSettingsSelected = false }
+                onRefreshLiveCameras?()
+            } else {
+                onStopLivePreview?()
+            }
+        }
+    }
+    @Published var isSettingsSelected = false {
+        didSet {
+            guard oldValue != isSettingsSelected else { return }
+            if isSettingsSelected {
+                if isLivePreviewSelected { isLivePreviewSelected = false }
+                reportRecords = OffloadReportStore.shared.allRecords()
+            }
+        }
+    }
+    @Published var liveCameraSources: [LiveCameraSource] = []
+    @Published var liveCameraStatus: LiveCameraPreviewStatus = .idle
+    @Published var livePreviewLayer: AVCaptureVideoPreviewLayer?
+    @Published var liveCSTLayer: CALayer?
+    @Published var liveInputColorSpace: ColorSpaceProfile = .rec709
+    @Published var liveBypassCST: Bool = false
+
+    var onRefreshLiveCameras: (() -> Void)?
+    var onStartLivePreview: ((LiveCameraSource.ID) -> Void)?
+    var onStopLivePreview: (() -> Void)?
+    var onSetLiveColorSpace: ((ColorSpaceProfile) -> Void)?
+    var onSetLiveBypassCST: ((Bool) -> Void)?
+
     // Callbacks (Tab 1)
-    var onStartImport: (([ScanResult], String, URL, VideoImportExportMode, TranscodeCodecPreset, ColorSpaceProfile?) -> Void)?
+    var onStartImport: (([ScanResult], String, URL, [URL], HashAlgorithm, VideoImportExportMode, TranscodeCodecPreset, ColorSpaceProfile?) -> Void)?
     var onCancelImportRestore: (() -> Void)?
     var onPickManualSource: (() -> Void)?
     var onPickDestination: (() -> Void)?
+    var onAddExtraDestination: (() -> Void)?
+    var onRemoveExtraDestination: ((Int) -> Void)?
+    var onSaveDestinationPreset: ((String) -> Void)?
+    var onApplyDestinationPreset: ((DestinationPreset) -> Void)?
+    var onDeleteDestinationPreset: ((UUID) -> Void)?
+    var onExportTaskReportPDF: (([OffloadReportRecord], String) -> Void)?
+    var onExportWeeklyReportPDF: (() -> Void)?
     var onOpenLogs: (() -> Void)?
     var onToggleLaunchAtLogin: (() -> Void)?
     var onRefreshVolumes: (() -> Void)?
     var onRenameDevice: ((ScanResult, String, AliasScope) -> Void)?
     var onClearDeviceAlias: ((ScanResult) -> Void)?
     var onResumeInterruptedJob: ((JobJournal) -> Void)?
+    var onDeleteResumableJob: ((JobJournal) -> Void)?
+    var onDeleteHistoryEntry: ((UUID) -> Void)?
+    var onClearAllTaskRecords: (() -> Void)?
 
     // Callbacks (Tab 2)
     var onAddTranscodeFiles: (() -> Void)?
@@ -305,10 +373,26 @@ final class AppState: ObservableObject {
         return "自动 · 多卡匹配"
     }
 
+    var allDestURLs: [URL] {
+        [destURL] + extraDestURLs
+    }
+
     var preflightResult: PreflightCheckResult? {
         let scans = selectedScans
         guard !scans.isEmpty else { return nil }
-        return Preflight.check(scans: scans, destRoot: destURL)
+        let checks = Preflight.checkMultiple(scans: scans, destRoots: allDestURLs)
+        if let firstFailIdx = checks.firstIndex(where: { !$0.ok }) {
+            let fail = checks[firstFailIdx]
+            let tag = firstFailIdx == 0 ? "主盘 A" : "备盘 \(firstFailIdx == 1 ? "B" : "C\(firstFailIdx)")"
+            return PreflightCheckResult(
+                ok: false,
+                requiredBytes: fail.requiredBytes,
+                availableBytes: fail.availableBytes,
+                deficitBytes: fail.deficitBytes,
+                rejectionReason: "[\(tag)] \(fail.rejectionReason ?? "空间不足或路径无效")"
+            )
+        }
+        return checks.first
     }
 
     var importDisabledReason: String? {
@@ -337,7 +421,7 @@ final class AppState: ObservableObject {
             importVideoExportMode = .originalOnly
             showImportModeSheet = true
         } else {
-            onStartImport?(selectedScans, sanitizedNote, destURL, .originalOnly, importTranscodeCodec, nil)
+            onStartImport?(selectedScans, sanitizedNote, destURL, extraDestURLs, hashAlgorithm, .originalOnly, importTranscodeCodec, nil)
         }
     }
 
@@ -464,6 +548,11 @@ final class AppState: ObservableObject {
 
     func isResumableJobMounted(_ job: JobJournal) -> Bool {
         recognizedScans.contains { $0.volumeUUID == job.volumeUUID && $0.fingerprint == job.fingerprint }
+    }
+
+    func selectTranscodeScenario(_ scenario: TranscodeScenario) {
+        transcodeOptions.applyScenario(scenario)
+        selectedTranscodeCategory = transcodeOptions.codecPreset.category
     }
 
     func selectTranscodeCategory(_ category: TranscodeCategory) {

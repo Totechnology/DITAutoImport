@@ -4,6 +4,7 @@ import CryptoKit
 import CoreGraphics
 import CoreImage
 import CoreMedia
+import CoreVideo
 import ImageIO
 import UniformTypeIdentifiers
 import DITCore
@@ -18,6 +19,123 @@ func check(_ cond: Bool, _ name: String) {
         print("FAIL: \(name)")
         failCount += 1
     }
+}
+
+@MainActor
+func waitForCameraCheck(_ condition: () -> Bool) async {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition() && ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+}
+
+@MainActor
+func checkLiveCameraPreview() async {
+    let preview = LiveCameraPreview()
+    let missingCameraID = UUID().uuidString
+    var sources: [LiveCameraSource]?
+    var statuses: [LiveCameraPreviewStatus] = []
+    var publishedLayer = false
+    preview.onSourcesChanged = { sources = $0 }
+    preview.onPreviewChanged = { status, layer in
+        statuses.append(status)
+        publishedLayer = publishedLayer || layer != nil
+    }
+
+    preview.refreshSources()
+    preview.start(cameraID: missingCameraID)
+    await waitForCameraCheck {
+        if case .failed? = statuses.last { return sources != nil }
+        return false
+    }
+    check(sources.map { Set($0.map(\.id)).count == $0.count } == true, "Live camera discovery returns unique source IDs")
+    if case .failed? = statuses.last {
+        check(!publishedLayer && !statuses.contains(.requestingPermission), "Missing camera fails before permission or preview")
+    } else {
+        check(false, "Missing camera reports a failure")
+    }
+
+    sources = nil
+    statuses.removeAll()
+    preview.start(cameraID: missingCameraID)
+    preview.stop()
+    preview.refreshSources()
+    await waitForCameraCheck { sources != nil }
+    check(
+        sources != nil && statuses == [.starting(cameraID: missingCameraID), .idle] && !publishedLayer,
+        "Stopping a pending camera request clears preview and ignores stale completion"
+    )
+
+    // v2.1 Live Camera Real-Time Metal Log -> Rec.709 CST Checks
+    preview.setInputColorSpace(.sonySLog3Cine)
+    check(preview.isCSTActive && preview.inputColorSpace == .sonySLog3Cine, "LiveCameraPreview activates real-time CST when Log profile is mounted")
+    preview.setCSTBypassed(true)
+    check(!preview.isCSTActive && preview.isCSTBypassed, "LiveCameraPreview Hold-to-Compare bypass temporarily suspends CST")
+    preview.setCSTBypassed(false)
+    preview.setInputColorSpace(.rec709)
+    check(!preview.isCSTActive, "LiveCameraPreview returns to zero-overhead Rec.709 passthrough")
+
+    var pbOpt: CVPixelBuffer?
+    let cvStatus = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        32,
+        32,
+        kCVPixelFormatType_32BGRA,
+        [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary,
+        &pbOpt
+    )
+    if cvStatus == kCVReturnSuccess, let pb = pbOpt {
+        CVPixelBufferLockBaseAddress(pb, [])
+        if let base = CVPixelBufferGetBaseAddress(pb) {
+            let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+            // Fill with Sony S-Log3 lifted black pedestal (~24/255 = 0.094, which looks milky grey in raw Log)
+            for y in 0..<32 {
+                let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt8.self)
+                for x in 0..<32 {
+                    row[x * 4 + 0] = 24 // B
+                    row[x * 4 + 1] = 24 // G
+                    row[x * 4 + 2] = 24 // R
+                    row[x * 4 + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+
+        let passthruCG = LiveCameraPreview.renderCSTFrame(pixelBuffer: pb, input: .rec709, output: .rec709)
+        let restoredCG = LiveCameraPreview.renderCSTFrame(pixelBuffer: pb, input: .sonySLog3Cine, output: .rec709)
+        if let pCG = passthruCG, let rCG = restoredCG,
+           let pData = pCG.dataProvider?.data, let rData = rCG.dataProvider?.data {
+            let pPtr = CFDataGetBytePtr(pData)!
+            let rPtr = CFDataGetBytePtr(rData)!
+            let rawLuma = Int(pPtr[0])
+            let restoredLuma = Int(rPtr[0])
+            check(
+                rawLuma >= 20 && restoredLuma <= 6,
+                "LiveCameraPreview Metal CST restores S-Log3 lifted black pedestal (\(rawLuma)/255 -> \(restoredLuma)/255 true Rec.709 black)"
+            )
+        } else {
+            check(false, "LiveCameraPreview.renderCSTFrame rendered valid CGImages")
+        }
+    } else {
+        check(false, "Allocated CVPixelBuffer for live CST test")
+    }
+}
+
+func finishWithLiveCameraChecks(onlyLiveCamera: Bool = false) -> Never {
+    Task { @MainActor in
+        await checkLiveCameraPreview()
+        if failCount == 0 {
+            print(onlyLiveCamera ? "LIVE CAMERA PASS" : "ALL PASS")
+        } else {
+            print("FAILED \(failCount) checks")
+        }
+        exit(failCount == 0 ? 0 : 1)
+    }
+    dispatchMain()
+}
+
+if CommandLine.arguments.contains("--live-camera-only") {
+    finishWithLiveCameraChecks(onlyLiveCamera: true)
 }
 
 // MARK: - Synthetic MP4 Box Builder for MP4Probe tests
@@ -816,14 +934,351 @@ do {
     check(samplePhotoLocated != nil, "Nano Banana LUT sample photo located at \(samplePhotoLocated?.lastPathComponent ?? "nil")")
     let loadedBase = PhotoLUTProcessor.loadPreviewBaseCGImage(sourceURL: nil, isVideo: false, maxDimension: 840)
     check(loadedBase.width == 840 && (470...475).contains(loadedBase.height), "Hardware ImageIO loads bundled Nano Banana LUT sample photo (\(loadedBase.width)x\(loadedBase.height))")
+
+    // 7a. v1.6.0 Multi-Destination Backup + DestinationPresetStore
+    let presetSupportDir = tmpBase.appendingPathComponent("PresetSupport", isDirectory: true)
+    let presetStore = DestinationPresetStore()
+    let destMultiA = tmpBase.appendingPathComponent("Dest_MultiA", isDirectory: true)
+    let destMultiB = tmpBase.appendingPathComponent("Dest_MultiB", isDirectory: true)
+    let samplePreset = DestinationPreset(name: "外拍双盘同步", paths: [destMultiA.path, destMultiB.path])
+    try presetStore.save(samplePreset, baseSupportDir: presetSupportDir)
+    let loadedPresets = presetStore.list(baseSupportDir: presetSupportDir)
+    check(loadedPresets.count == 1 && loadedPresets[0].name == "外拍双盘同步" && loadedPresets[0].paths.count == 2, "DestinationPresetStore persists and reloads multi-path preset")
+
+    var multiDestReserved = Set<String>()
+    var sawDualProgressTelemetry = false
+    let multiDestOutcome = multiRunner.run(
+        scan: m709Scan,
+        note: "双盘测试",
+        destRoot: destMultiA,
+        reservedFolderNames: &multiDestReserved,
+        supportDir: multiJournalSupport,
+        logsDir: multiLogs,
+        skipPreflightCheck: true,
+        extraDestRoots: [destMultiB],
+        hashAlgorithm: .sha256,
+        maxVerifyRetries: 3
+    ) { prog in
+        if prog.destCount == 2 && prog.perDestProgress.count == 2 && prog.perDestSpeedMBps.count == 2 {
+            sawDualProgressTelemetry = true
+        }
+    }
+    let multiADirs = try fm.contentsOfDirectory(atPath: destMultiA.path).sorted()
+    let multiBDirs = try fm.contentsOfDirectory(atPath: destMultiB.path).sorted()
+    check(
+        multiDestOutcome.status == .done &&
+        multiDestOutcome.hashAlgorithm == .sha256 &&
+        multiDestOutcome.committedFolders.count == 2 &&
+        multiDestOutcome.extraCommittedFolders.count == 2 &&
+        multiADirs == multiBDirs &&
+        sawDualProgressTelemetry,
+        "Multi-destination simultaneous copy commits identical folders to A & B with SHA-256 & dual speed telemetry"
+    )
+
+    // 7b. v1.6.0 Hash Mismatch Auto-Retry (inject 1-byte corruption on dest B attempt 0)
+    let destRetryA = tmpBase.appendingPathComponent("Dest_RetryA", isDirectory: true)
+    let destRetryB = tmpBase.appendingPathComponent("Dest_RetryB", isDirectory: true)
+    var retryReserved = Set<String>()
+    let retryOutcome = multiRunner.run(
+        scan: m709Scan,
+        note: "重拷自测",
+        destRoot: destRetryA,
+        reservedFolderNames: &retryReserved,
+        supportDir: multiJournalSupport,
+        logsDir: multiLogs,
+        skipPreflightCheck: true,
+        extraDestRoots: [destRetryB],
+        hashAlgorithm: .sha256,
+        maxVerifyRetries: 3,
+        simulateCorruptOnceDestIndex: 1
+    )
+    check(
+        retryOutcome.status == .done &&
+        retryOutcome.retryCount == 1 &&
+        retryOutcome.fileSummaries.contains(where: { $0.retries == 1 && $0.verified }),
+        "Corrupted write on dest B triggers automatic hash mismatch re-copy and recovers cleanly (retries=\(retryOutcome.retryCount))"
+    )
+
+    // 7c. v1.6.0 3-Scenario Transcode Options (Proxy / Archive / Delivery) + Tunable Args
+    var scenarioOpts = TranscodeOptions()
+    scenarioOpts.applyScenario(.proxy)
+    check(scenarioOpts.codecPreset == .prores422Proxy && scenarioOpts.maxResolution == .fhd1080p && scenarioOpts.audioPreset == .aac128, "TranscodeScenario .proxy applies lightweight 1080p ProRes Proxy defaults")
+    scenarioOpts.applyScenario(.archive)
+    check(scenarioOpts.codecPreset == .prores422HQ && scenarioOpts.maxResolution == .original && scenarioOpts.audioPreset == .copyPassthru && !scenarioOpts.grading.enableCST, "TranscodeScenario .archive applies original-res ProRes 422 HQ defaults")
+    scenarioOpts.applyScenario(.delivery)
+    scenarioOpts.targetFPS = .fps25
+    let hbArgs = TranscodeRunner.buildHandBrakeArguments(
+        sourceURL: m709MP4,
+        partialURL: tmpBase.appendingPathComponent("out.partial.mp4"),
+        container: .mp4,
+        options: scenarioOpts
+    )
+    check(
+        scenarioOpts.codecPreset == .vtH265_10bit &&
+        scenarioOpts.targetBitrateMbps == 18 &&
+        hbArgs.contains("-b") && hbArgs.contains("18000") &&
+        hbArgs.contains("-r") && hbArgs.contains("25") &&
+        hbArgs.contains("--cfr") && hbArgs.contains("256"),
+        "TranscodeScenario .delivery + tunable FPS/bitrate/audio generate valid HandBrakeCLI args"
+    )
+
+    // 7d. v1.6.0 OffloadReportStore Filtering + Task Report PDF & Weekly Report PDF Generation
+    let reportStore = OffloadReportStore()
+    let rec1 = OffloadReportRecord(
+        jobId: multiDestOutcome.jobId,
+        createdAt: Date().addingTimeInterval(-3600),
+        completedAt: Date(),
+        durationSeconds: max(0.5, multiDestOutcome.durationSeconds),
+        deviceName: "Sony A6700",
+        volumeName: "SONY_M709",
+        note: "双盘测试",
+        status: .done,
+        destinationPaths: [destMultiA.path, destMultiB.path],
+        committedFolders: (multiDestOutcome.committedFolders + multiDestOutcome.extraCommittedFolders).map(\.path),
+        totalFiles: multiDestOutcome.totalCopiedFiles,
+        verifiedFiles: multiDestOutcome.totalCopiedFiles,
+        totalBytes: multiDestOutcome.totalBytes,
+        averageSpeedMBps: 412.5,
+        hashAlgorithm: .sha256,
+        retryCount: retryOutcome.retryCount,
+        liveGeneratedCount: 0,
+        rec709ExportedCount: 1,
+        fileSummaries: retryOutcome.fileSummaries
+    )
+    reportStore.append(rec1, baseSupportDir: presetSupportDir)
+    let filteredReports = reportStore.filtered(from: Date().addingTimeInterval(-7200), to: Date().addingTimeInterval(60), query: "双盘", baseSupportDir: presetSupportDir)
+    check(filteredReports.count == 1 && filteredReports[0].deviceName == "Sony A6700", "OffloadReportStore filters records by date range and keyword")
+
+    let taskPDFURL = tmpBase.appendingPathComponent("task_report.pdf")
+    try PDFReportGenerator.exportTaskReportPDF(records: filteredReports, title: "DIT 安全拷卡测试报告", to: taskPDFURL)
+    let taskPDFData = try Data(contentsOf: taskPDFURL)
+    let taskPDFDoc = CGPDFDocument(taskPDFURL as CFURL)
+    check(
+        taskPDFData.starts(with: Data("%PDF-".utf8)) && taskPDFData.count > 5000 && (taskPDFDoc?.numberOfPages ?? 0) >= 1,
+        "PDFReportGenerator creates valid Task Report PDF (\(taskPDFData.count) bytes, \(taskPDFDoc?.numberOfPages ?? 0) pages)"
+    )
+
+    let week = reportStore.recordsInWeek(containing: Date(), baseSupportDir: presetSupportDir)
+    let weeklyPDFURL = tmpBase.appendingPathComponent("weekly_report.pdf")
+    try PDFReportGenerator.exportWeeklyReportPDF(records: week.records, weekStart: week.start, weekEnd: week.end, to: weeklyPDFURL)
+    let weeklyPDFData = try Data(contentsOf: weeklyPDFURL)
+    let weeklyPDFDoc = CGPDFDocument(weeklyPDFURL as CFURL)
+    check(
+        weeklyPDFData.starts(with: Data("%PDF-".utf8)) && weeklyPDFData.count > 5000 && (weeklyPDFDoc?.numberOfPages ?? 0) >= 1,
+        "PDFReportGenerator creates valid Client Weekly Report PDF (\(weeklyPDFData.count) bytes, \(weeklyPDFDoc?.numberOfPages ?? 0) pages)"
+    )
+
+    // 8a. v1.7.0 High-Density 1,200-File Offload Benchmark (O(1) WAL + Streaming Log + Single-Pass Hash + Concurrent Small-File Copy)
+    let stressCard = tmpBase.appendingPathComponent("SONY_STRESS_1200", isDirectory: true)
+    let stressBatch1 = stressCard.appendingPathComponent("DCIM/10060924", isDirectory: true)
+    let stressBatch2 = stressCard.appendingPathComponent("DCIM/10060925", isDirectory: true)
+    try fm.createDirectory(at: stressBatch1, withIntermediateDirectories: true)
+    try fm.createDirectory(at: stressBatch2, withIntermediateDirectories: true)
+    try fm.createDirectory(at: stressCard.appendingPathComponent("PRIVATE/M4ROOT/CLIP", isDirectory: true), withIntermediateDirectories: true)
+
+    let dummyPhotoPayload = Data(repeating: 0x5A, count: 16 * 1024)
+    for i in 1...600 {
+        let jpgName = String(format: "DSC%05d.JPG", i)
+        let rawName = String(format: "DSC%05d.ARW", i)
+        let targetDir = (i <= 300) ? stressBatch1 : stressBatch2
+        try dummyPhotoPayload.write(to: targetDir.appendingPathComponent(jpgName))
+        try dummyPhotoPayload.write(to: targetDir.appendingPathComponent(rawName))
+    }
+
+    let stressScan = Scanner.scan(root: stressCard, deviceHint: .a6700, volumeUUIDOverride: "UUID-STRESS-1200")
+    check(stressScan.files.count == 1200, "Stress fixture scanned 1,200 files accurately")
+
+    // Test IncrementalJournalWriter uncheckpointed WAL replay directly
+    let walTestSupport = tmpBase.appendingPathComponent("WALReplaySupport", isDirectory: true)
+    let dummyJournal = JobJournal(
+        jobId: "WAL-TEST-1",
+        createdAt: Date(),
+        updatedAt: Date(),
+        device: .a6700,
+        volumeUUID: "UUID-WAL",
+        volumeName: "WAL",
+        fingerprint: "fp",
+        note: "压测",
+        destRoot: "/tmp",
+        status: .copying,
+        folderPlans: [],
+        fileRecords: [
+            "DCIM/10060924/DSC00001.JPG": FileCopyRecord(relPath: "DCIM/10060924/DSC00001.JPG", folderFinalName: "f", destRelPath: "DSC00001.JPG", size: 16384, status: .pending),
+            "DCIM/10060924/DSC00002.JPG": FileCopyRecord(relPath: "DCIM/10060924/DSC00002.JPG", folderFinalName: "f", destRelPath: "DSC00002.JPG", size: 16384, status: .pending)
+        ]
+    )
+    try JournalStore.save(dummyJournal, baseSupportDir: walTestSupport)
+    let walOnlyWriter = IncrementalJournalWriter(jobId: "WAL-TEST-1", baseSupportDir: walTestSupport, checkpointIntervalCount: 500, checkpointIntervalSeconds: 600)
+    walOnlyWriter.appendDelta(JournalRecordDelta(relPath: "DCIM/10060924/DSC00001.JPG", md5Src: "abc123", md5Dst: nil, status: .copied), currentJournal: dummyJournal)
+    walOnlyWriter.closeHandle()
+    let replayedJournal = try JournalStore.load(from: JournalStore.journalURL(jobId: "WAL-TEST-1", baseSupportDir: walTestSupport))
+    check(
+        replayedJournal.fileRecords["DCIM/10060924/DSC00001.JPG"]?.status == .copied &&
+        replayedJournal.fileRecords["DCIM/10060924/DSC00001.JPG"]?.md5Src == "abc123" &&
+        replayedJournal.fileRecords["DCIM/10060924/DSC00002.JPG"]?.status == .pending,
+        "IncrementalJournalWriter JSONL WAL replays uncheckpointed deltas accurately on crash recovery"
+    )
+
+    let stressDest = tmpBase.appendingPathComponent("Dest_Stress1200", isDirectory: true)
+    let stressSupport = tmpBase.appendingPathComponent("StressSupport", isDirectory: true)
+    let stressLogs = tmpBase.appendingPathComponent("StressLogs", isDirectory: true)
+    var stressReserved = Set<String>()
+    let tStressStart = Date()
+    let stressOutcome = multiRunner.run(
+        scan: stressScan,
+        note: "千件极速压测",
+        destRoot: stressDest,
+        reservedFolderNames: &stressReserved,
+        supportDir: stressSupport,
+        logsDir: stressLogs,
+        skipPreflightCheck: true,
+        hashAlgorithm: .md5
+    )
+    let stressElapsed = Date().timeIntervalSince(tStressStart)
+    let filesPerSec = Double(stressOutcome.totalCopiedFiles) / max(0.001, stressElapsed)
+    check(
+        stressOutcome.status == .done &&
+        stressOutcome.totalCopiedFiles == 1200 &&
+        stressOutcome.copiedFileURLMap.count == 1200 &&
+        stressElapsed < 12.0,
+        String(format: "1,200-file concurrent offload + single-pass verify completed in %.2fs (%.0f files/sec)", stressElapsed, filesPerSec)
+    )
+
+    // 8b. v1.7.0 Single-Pass Fused CST+LUT Filter + Parallel 2-Way Local-SSD Hardware HEVC 10-bit Rec.709 Export
+    let fusedGrading = ColorGradingConfig(
+        enableCST: true,
+        inputSpace: .sonySLog3Cine,
+        advancedOutputEnabled: false,
+        outputSpace: .rec709,
+        lutID: "builtin_kodak_portra_400",
+        lutIntensity: 0.85
+    )
+    let fusedFilters = try ColorPipeline.makeFilters(grading: fusedGrading, lutLibrary: reloadedLib)
+    check(fusedFilters.count == 1, "ColorPipeline fuses active CST + active LUT into 1 single GPU CIColorCube pass")
+
+    let multiClipCard = tmpBase.appendingPathComponent("SONY_FAST709_3CLIPS", isDirectory: true)
+    let multiClipDir = multiClipCard.appendingPathComponent("PRIVATE/M4ROOT/CLIP", isDirectory: true)
+    try fm.createDirectory(at: multiClipDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: multiClipCard.appendingPathComponent("DCIM/100MSDCF", isDirectory: true), withIntermediateDirectories: true)
+    for clipIdx in 1...3 {
+        let clipURL = multiClipDir.appendingPathComponent(String(format: "C%04d.MP4", clipIdx))
+        try fm.copyItem(at: m709MP4, to: clipURL)
+    }
+    let fast709Scan = Scanner.scan(root: multiClipCard, deviceHint: .sony, volumeUUIDOverride: "UUID-FAST709")
+    let fast709Dest = tmpBase.appendingPathComponent("Dest_Fast709", isDirectory: true)
+    var fast709Reserved = Set<String>()
+    let fastArchiveOutcome = multiRunner.run(
+        scan: fast709Scan,
+        note: "极速709",
+        destRoot: fast709Dest,
+        reservedFolderNames: &fast709Reserved,
+        supportDir: stressSupport,
+        logsDir: stressLogs,
+        skipPreflightCheck: true
+    )
+    let t709Start = Date()
+    let fast709Export = Rec709ImportExporter.export(
+        scan: fast709Scan,
+        note: "极速709",
+        destRoot: fast709Dest,
+        codec: .vtH265_10bit,
+        inputColorOverride: .sonySLog3Cine,
+        reservedFolderNames: &fast709Reserved,
+        runner: TranscodeRunner(),
+        localSourceOverrides: fastArchiveOutcome.copiedFileURLMap,
+        maxParallelClips: 2
+    )
+    let fast709Elapsed = Date().timeIntervalSince(t709Start)
+    let fast709Files = (fast709Export.committedFolders.first.flatMap { try? fm.contentsOfDirectory(atPath: $0.path) } ?? []).filter { $0.hasSuffix(".mp4") }
+    check(
+        fastArchiveOutcome.status == .done &&
+        fast709Export.doneCount == 3 &&
+        fast709Files.count == 3,
+        String(format: "Parallel 2-way HEVC 10-bit Rec.709 export from local SSD completed 3 clips in %.2fs", fast709Elapsed)
+    )
+
+    // 9. v2.1 Multi-Threaded Large-File Offload + Cumulative Spot-Check Milestones + Delete Resumable Task Cleanup
+    let spotCard = tmpBase.appendingPathComponent("SONY_V21_SPOT", isDirectory: true)
+    let spotPhotoDir = spotCard.appendingPathComponent("DCIM/10060924", isDirectory: true)
+    try fm.createDirectory(at: spotPhotoDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: spotCard.appendingPathComponent("PRIVATE/M4ROOT/CLIP", isDirectory: true), withIntermediateDirectories: true)
+
+    // 4 files x 3.5 MiB = 14 MiB total (> 3 MiB each so Copier exercises 3-window Head/Mid/Tail 1 MiB sample hashing!)
+    let largePayloadSize = 3_670_016 // 3.5 MiB
+    var variedPayload = Data(count: largePayloadSize)
+    variedPayload.withUnsafeMutableBytes { buf in
+        guard let ptr = buf.bindMemory(to: UInt8.self).baseAddress else { return }
+        for idx in 0..<largePayloadSize {
+            ptr[idx] = UInt8((idx * 31 + 17) & 0xFF)
+        }
+    }
+    for i in 1...4 {
+        let fURL = spotPhotoDir.appendingPathComponent(String(format: "DSC0900%d.ARW", i))
+        try variedPayload.write(to: fURL)
+    }
+
+    let spotScan = Scanner.scan(root: spotCard, deviceHint: .a6700, volumeUUIDOverride: "UUID-V21-SPOT")
+    let spotDestA = tmpBase.appendingPathComponent("Dest_SpotA", isDirectory: true)
+    let spotDestB = tmpBase.appendingPathComponent("Dest_SpotB", isDirectory: true)
+    let spotSupport = tmpBase.appendingPathComponent("SpotSupport", isDirectory: true)
+    let spotLogs = tmpBase.appendingPathComponent("SpotLogs", isDirectory: true)
+    var spotReserved = Set<String>()
+
+    // 9a. Interrupt multi-dest job, then manually delete interrupted job -> verify .partial folders & journal removed (never auto-resumes)
+    let interruptedSpot = multiRunner.run(
+        scan: spotScan,
+        note: "手动删除断点测试",
+        destRoot: spotDestA,
+        reservedFolderNames: &spotReserved,
+        supportDir: spotSupport,
+        logsDir: spotLogs,
+        failAfterFiles: 1,
+        skipPreflightCheck: true,
+        extraDestRoots: [spotDestB]
+    )
+    let beforeDeleteJournal = JournalStore.findInterruptedJob(volumeUUID: spotScan.volumeUUID, fingerprint: spotScan.fingerprint, baseSupportDir: spotSupport)
+    let partialExistsBeforeA = ((try? fm.contentsOfDirectory(atPath: spotDestA.path)) ?? []).contains { $0.hasSuffix(".partial") }
+    let partialExistsBeforeB = ((try? fm.contentsOfDirectory(atPath: spotDestB.path)) ?? []).contains { $0.hasSuffix(".partial") }
+    check(interruptedSpot.status == .interrupted && beforeDeleteJournal != nil && partialExistsBeforeA && partialExistsBeforeB, "Interrupted multi-dest job creates journal and .partial staging on A & B")
+
+    JournalStore.deleteInterruptedJob(jobId: interruptedSpot.jobId, removeStagingFolders: true, baseSupportDir: spotSupport)
+    let afterDeleteJournal = JournalStore.findInterruptedJob(volumeUUID: spotScan.volumeUUID, fingerprint: spotScan.fingerprint, baseSupportDir: spotSupport)
+    let partialExistsAfterA = ((try? fm.contentsOfDirectory(atPath: spotDestA.path)) ?? []).contains { $0.hasSuffix(".partial") }
+    let partialExistsAfterB = ((try? fm.contentsOfDirectory(atPath: spotDestB.path)) ?? []).contains { $0.hasSuffix(".partial") }
+    check(
+        afterDeleteJournal == nil &&
+        JournalStore.listInterruptedJobs(baseSupportDir: spotSupport).isEmpty &&
+        !partialExistsAfterA &&
+        !partialExistsAfterB &&
+        fm.fileExists(atPath: spotPhotoDir.appendingPathComponent("DSC09001.ARW").path),
+        "Deleting interrupted task permanently removes resume journal & .partial staging on A & B without touching source card"
+    )
+
+    // 9b. Multi-threaded copy across >3 MiB files with 6 MiB cumulative spot-check milestone + Head/Mid/Tail corruption recovery
+    var spotReserved2 = Set<String>()
+    let spotOutcome = multiRunner.run(
+        scan: spotScan,
+        note: "分段轻量抽样",
+        destRoot: spotDestA,
+        reservedFolderNames: &spotReserved2,
+        supportDir: spotSupport,
+        logsDir: spotLogs,
+        skipPreflightCheck: true,
+        extraDestRoots: [spotDestB],
+        hashAlgorithm: .md5,
+        maxVerifyRetries: 2,
+        spotCheckIntervalBytes: 6 * 1024 * 1024, // 14 MiB / 6 MiB -> 2 periodic passes + 1 tail pass = 3 passes
+        simulateCorruptOnceDestIndex: 1
+    )
+    check(
+        spotOutcome.status == .done &&
+        spotOutcome.totalCopiedFiles == 4 &&
+        spotOutcome.spotCheckCount >= 2 &&
+        spotOutcome.retryCount == 1,
+        "Multi-threaded >3MiB copy triggers periodic Head/Mid/Tail lightweight spot checks (passes=\(spotOutcome.spotCheckCount)) and recovers from corruption"
+    )
 } catch {
     check(false, "End-to-end test threw unexpected error: \(error)")
 }
 
-if failCount == 0 {
-    print("ALL PASS")
-    exit(0)
-} else {
-    print("FAILED \(failCount) checks")
-    exit(1)
-}
+finishWithLiveCameraChecks()

@@ -26,6 +26,7 @@ let package = Package(
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreText"),
                 .linkedFramework("Metal"),
                 .linkedFramework("Accelerate"),
                 .linkedFramework("UniformTypeIdentifiers"),
@@ -54,6 +55,8 @@ let package = Package(
             dependencies: ["DITCore"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("QuartzCore"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CoreText"),
                 .linkedFramework("IOKit"),

@@ -945,41 +945,45 @@ public enum ColorPipeline {
         cubeCacheLock.unlock()
 
         let dim = 33
-        var floats = [Float]()
-        floats.reserveCapacity(dim * dim * dim * 4)
+        let totalFloats = dim * dim * dim * 4
+        var floats = [Float](repeating: 1.0, count: totalFloats)
 
         let matrix = conversionMatrix(from: gamut(for: input), to: gamut(for: output))
         let shouldRolloff = applyToneMapping && input.isLogSpace && output.isDisplayReferred
 
-        for bIdx in 0..<dim {
-            let fb = Double(bIdx) / Double(dim - 1)
-            let lb = toLinear(fb, profile: input)
-            for gIdx in 0..<dim {
-                let fg = Double(gIdx) / Double(dim - 1)
-                let lg = toLinear(fg, profile: input)
-                for rIdx in 0..<dim {
-                    let fr = Double(rIdx) / Double(dim - 1)
-                    let lr = toLinear(fr, profile: input)
+        floats.withUnsafeMutableBufferPointer { outBuf in
+            guard let basePtr = outBuf.baseAddress else { return }
+            let rawAddr = Int(bitPattern: basePtr)
+            DispatchQueue.concurrentPerform(iterations: dim) { bIdx in
+                let ptr = UnsafeMutablePointer<Float>(bitPattern: rawAddr)!
+                let fb = Double(bIdx) / Double(dim - 1)
+                let lb = toLinear(fb, profile: input)
+                let sliceBase = bIdx * dim * dim * 4
+                for gIdx in 0..<dim {
+                    let fg = Double(gIdx) / Double(dim - 1)
+                    let lg = toLinear(fg, profile: input)
+                    let rowBase = sliceBase + gIdx * dim * 4
+                    for rIdx in 0..<dim {
+                        let fr = Double(rIdx) / Double(dim - 1)
+                        let lr = toLinear(fr, profile: input)
 
-                    var (mr, mg, mb) = matrix.mulVec(lr, lg, lb)
-                    if shouldRolloff {
-                        mr = filmicShoulder(max(0.0, mr))
-                        mg = filmicShoulder(max(0.0, mg))
-                        mb = filmicShoulder(max(0.0, mb))
-                    } else if output == .rec709 || output == .displayP3 || output == .linear {
-                        mr = max(0.0, mr)
-                        mg = max(0.0, mg)
-                        mb = max(0.0, mb)
+                        var (mr, mg, mb) = matrix.mulVec(lr, lg, lb)
+                        if shouldRolloff {
+                            mr = filmicShoulder(max(0.0, mr))
+                            mg = filmicShoulder(max(0.0, mg))
+                            mb = filmicShoulder(max(0.0, mb))
+                        } else if output == .rec709 || output == .displayP3 || output == .linear {
+                            mr = max(0.0, mr)
+                            mg = max(0.0, mg)
+                            mb = max(0.0, mb)
+                        }
+
+                        let idx = rowBase + rIdx * 4
+                        ptr[idx]     = Float(min(1.0, max(0.0, fromLinear(mr, profile: output))))
+                        ptr[idx + 1] = Float(min(1.0, max(0.0, fromLinear(mg, profile: output))))
+                        ptr[idx + 2] = Float(min(1.0, max(0.0, fromLinear(mb, profile: output))))
+                        ptr[idx + 3] = 1.0
                     }
-
-                    let outR = Float(min(1.0, max(0.0, fromLinear(mr, profile: output))))
-                    let outG = Float(min(1.0, max(0.0, fromLinear(mg, profile: output))))
-                    let outB = Float(min(1.0, max(0.0, fromLinear(mb, profile: output))))
-
-                    floats.append(outR)
-                    floats.append(outG)
-                    floats.append(outB)
-                    floats.append(1.0)
                 }
             }
         }
@@ -1052,32 +1056,114 @@ public enum ColorPipeline {
         return ColorCubeData(dimension: dim, data: blendedData)
     }
 
+    /// Fuses two 3D LUT cubes (`second(first(rgb))`) via parallel trilinear interpolation so GPU runs 1 pass instead of 2.
+    public static func fuseCubes(_ first: ColorCubeData, _ second: ColorCubeData) -> ColorCubeData {
+        let dim1 = first.dimension
+        let dim2 = second.dimension
+        let count1 = dim1 * dim1 * dim1
+        var outFloats = [Float](repeating: 1.0, count: count1 * 4)
+        let maxIdx2 = Float(max(1, dim2 - 1))
+
+        first.data.withUnsafeBytes { raw1 in
+            second.data.withUnsafeBytes { raw2 in
+                let f1 = raw1.bindMemory(to: Float.self)
+                let f2 = raw2.bindMemory(to: Float.self)
+                guard let p1 = f1.baseAddress, f1.count >= count1 * 4,
+                      let p2 = f2.baseAddress, f2.count >= dim2 * dim2 * dim2 * 4 else { return }
+
+                let addr1 = Int(bitPattern: p1)
+                let addr2 = Int(bitPattern: p2)
+
+                outFloats.withUnsafeMutableBufferPointer { outBuf in
+                    guard let pOut = outBuf.baseAddress else { return }
+                    let addrOut = Int(bitPattern: pOut)
+
+                    DispatchQueue.concurrentPerform(iterations: dim1) { bSlice in
+                        let src1 = UnsafePointer<Float>(bitPattern: addr1)!
+                        let lut2 = UnsafePointer<Float>(bitPattern: addr2)!
+                        let dst = UnsafeMutablePointer<Float>(bitPattern: addrOut)!
+                        let sliceOffset = bSlice * dim1 * dim1
+                        let strideG = dim2 * 4
+                        let strideB = dim2 * dim2 * 4
+
+                        for i in 0..<(dim1 * dim1) {
+                            let vIdx = (sliceOffset + i) * 4
+                            let r = min(1.0, max(0.0, src1[vIdx])) * maxIdx2
+                            let g = min(1.0, max(0.0, src1[vIdx + 1])) * maxIdx2
+                            let b = min(1.0, max(0.0, src1[vIdx + 2])) * maxIdx2
+
+                            let r0 = min(dim2 - 1, Int(r))
+                            let g0 = min(dim2 - 1, Int(g))
+                            let b0 = min(dim2 - 1, Int(b))
+                            let r1 = min(dim2 - 1, r0 + 1)
+                            let g1 = min(dim2 - 1, g0 + 1)
+                            let b1 = min(dim2 - 1, b0 + 1)
+
+                            let fr = r - Float(r0)
+                            let fg = g - Float(g0)
+                            let fb = b - Float(b0)
+
+                            let i000 = b0 * strideB + g0 * strideG + r0 * 4
+                            let i100 = b0 * strideB + g0 * strideG + r1 * 4
+                            let i010 = b0 * strideB + g1 * strideG + r0 * 4
+                            let i110 = b0 * strideB + g1 * strideG + r1 * 4
+                            let i001 = b1 * strideB + g0 * strideG + r0 * 4
+                            let i101 = b1 * strideB + g0 * strideG + r1 * 4
+                            let i011 = b1 * strideB + g1 * strideG + r0 * 4
+                            let i111 = b1 * strideB + g1 * strideG + r1 * 4
+
+                            for c in 0..<3 {
+                                let c00 = lut2[i000 + c] + (lut2[i100 + c] - lut2[i000 + c]) * fr
+                                let c10 = lut2[i010 + c] + (lut2[i110 + c] - lut2[i010 + c]) * fr
+                                let c01 = lut2[i001 + c] + (lut2[i101 + c] - lut2[i001 + c]) * fr
+                                let c11 = lut2[i011 + c] + (lut2[i111 + c] - lut2[i011 + c]) * fr
+                                let c0 = c00 + (c10 - c00) * fg
+                                let c1 = c01 + (c11 - c01) * fg
+                                dst[vIdx + c] = min(1.0, max(0.0, c0 + (c1 - c0) * fb))
+                            }
+                            dst[vIdx + 3] = 1.0
+                        }
+                    }
+                }
+            }
+        }
+
+        let fusedData = outFloats.withUnsafeBufferPointer { Data(buffer: $0) }
+        return ColorCubeData(dimension: dim1, data: fusedData)
+    }
+
     public static func makeFilters(
         grading: ColorGradingConfig,
         lutLibrary: LUTLibrary = .shared
     ) throws -> [CIFilter] {
-        var filters: [CIFilter] = []
-
+        var cstCube: ColorCubeData?
         if grading.hasActiveCST {
-            let cstCube = cstCubeData(
+            cstCube = cstCubeData(
                 from: grading.inputSpace,
                 to: grading.effectiveOutputSpace,
                 applyToneMapping: grading.applyToneMapping
             )
-            if let f = makeColorCubeFilter(cube: cstCube) {
-                filters.append(f)
-            }
         }
 
+        var lutCube: ColorCubeData?
         if let lutID = grading.lutID, !lutID.isEmpty, grading.lutIntensity > 0.001 {
             let rawLUT = try lutLibrary.cubeData(for: lutID)
-            let blended = blendCubeWithIdentity(rawLUT, intensity: grading.lutIntensity)
-            if let f = makeColorCubeFilter(cube: blended) {
-                filters.append(f)
-            }
+            lutCube = blendCubeWithIdentity(rawLUT, intensity: grading.lutIntensity)
         }
 
-        return filters
+        if let c1 = cstCube, let c2 = lutCube {
+            let fused = fuseCubes(c1, c2)
+            if let f = makeColorCubeFilter(cube: fused) {
+                return [f]
+            }
+        }
+        if let c1 = cstCube, let f = makeColorCubeFilter(cube: c1) {
+            return [f]
+        }
+        if let c2 = lutCube, let f = makeColorCubeFilter(cube: c2) {
+            return [f]
+        }
+        return []
     }
 
     public static func apply(filters: [CIFilter], to image: CIImage) -> CIImage {

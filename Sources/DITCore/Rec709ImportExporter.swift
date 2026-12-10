@@ -16,6 +16,8 @@ public struct Rec709ExportOutcome: Sendable {
 
 /// Exports card videos directly to top-level `{device}-{yyyyMMdd}-709-{note}` folders
 /// using strict `.partial` staging + atomic commit + collision `-02` naming.
+/// Automatically prefers already-copied local SSD files (`localSourceOverrides`) when available
+/// and runs 2 concurrent VideoToolbox hardware pipelines on Metal GPU Macs.
 public enum Rec709ImportExporter {
     public static func export(
         scan: ScanResult,
@@ -25,6 +27,8 @@ public enum Rec709ImportExporter {
         inputColorOverride: ColorSpaceProfile?,
         reservedFolderNames: inout Set<String>,
         runner: TranscodeRunner,
+        localSourceOverrides: [String: URL] = [:],
+        maxParallelClips: Int = 2,
         isCancelledCheck: (() -> Bool)? = nil,
         progress: ((Double, String) -> Void)? = nil
     ) -> Rec709ExportOutcome {
@@ -51,6 +55,15 @@ public enum Rec709ImportExporter {
                 lutID: nil
             )
 
+        // Prewarm CST cube once on main entry before parallel workers start
+        if grading.hasActiveCST {
+            _ = ColorPipeline.cstCubeData(
+                from: grading.inputSpace,
+                to: grading.effectiveOutputSpace,
+                applyToneMapping: grading.applyToneMapping
+            )
+        }
+
         var byDate: [String: [SourceFile]] = [:]
         for v in regularVideos {
             byDate[v.shootDate, default: []].append(v)
@@ -59,14 +72,20 @@ public enum Rec709ImportExporter {
 
         let prefix = scan.effectivePrefix
         let totalCount = regularVideos.count
-        var processedIndex = 0
+        let sourceRoot = URL(fileURLWithPath: scan.rootPath, isDirectory: true)
+        let csLabel = (resolvedInput == .rec709) ? "Rec.709 直转" : "\(resolvedInput.shortBadge)→709"
+
+        let useParallel = HardwareAccelerator.shared.capabilities.hasMetalGPU && maxParallelClips > 1 &&
+            (codec.isProRes || codec.supportsNativeColorPass)
+        let concurrency = useParallel ? min(maxParallelClips, 2) : 1
+
+        try? fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+
         var doneCount = 0
         var failCount = 0
         var cancelled = false
         var committedFolders: [URL] = []
-        let sourceRoot = URL(fileURLWithPath: scan.rootPath, isDirectory: true)
-
-        try? fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+        var completedBeforeGroup = 0
 
         for shootDate in sortedDates {
             if isCancelledCheck?() == true {
@@ -91,43 +110,110 @@ public enum Rec709ImportExporter {
                 try fm.createDirectory(at: partialURL, withIntermediateDirectories: true)
             } catch {
                 failCount += groupFiles.count
+                completedBeforeGroup += groupFiles.count
                 continue
             }
 
+            let groupCount = groupFiles.count
+            let groupLock = NSLock()
+            var clipFractions = [Double](repeating: 0.0, count: groupCount)
             var groupSucceeded = 0
-            for src in groupFiles {
-                if isCancelledCheck?() == true {
-                    cancelled = true
-                    break
-                }
+            var groupFailed = 0
+            var groupCancelled = false
+            var lastEmit = Date.distantPast
 
-                let srcURL = sourceRoot.appendingPathComponent(src.relPath)
-                let csLabel = (resolvedInput == .rec709) ? "Rec.709 直转" : "\(resolvedInput.shortBadge)→709"
-                let idxForMsg = processedIndex + 1
-                let msg = "输出 -709- [\(idxForMsg)/\(totalCount)] \(src.fileName) (\(csLabel))"
-                progress?(Double(processedIndex) / Double(totalCount), msg)
+            runner.clearChildRunners()
+            let sem = DispatchSemaphore(value: min(concurrency, groupCount))
+            let grp = DispatchGroup()
+            let workerQueue = DispatchQueue(label: "io.github.ditautoimport.rec709.pool", qos: .userInitiated, attributes: .concurrent)
 
-                let tcOpts = TranscodeOptions(
-                    codecPreset: codec,
-                    format: codec.defaultContainer,
-                    grading: grading,
-                    outputDir: partialURL
-                )
-                do {
-                    _ = try runner.transcode(sourceURL: srcURL, options: tcOpts) { p in
-                        let overall = (Double(processedIndex) + p.fraction) / Double(totalCount)
-                        progress?(overall, msg)
+            for (localIdx, src) in groupFiles.enumerated() {
+                groupLock.lock()
+                let stopNow = groupCancelled || (isCancelledCheck?() == true)
+                if stopNow { groupCancelled = true }
+                groupLock.unlock()
+                if stopNow { break }
+
+                sem.wait()
+                grp.enter()
+                workerQueue.async {
+                    defer {
+                        sem.signal()
+                        grp.leave()
                     }
-                    groupSucceeded += 1
-                    doneCount += 1
-                } catch TranscodeError.cancelled {
-                    cancelled = true
-                    break
-                } catch {
-                    failCount += 1
+                    groupLock.lock()
+                    let abort = groupCancelled || (isCancelledCheck?() == true)
+                    if abort { groupCancelled = true }
+                    groupLock.unlock()
+                    if abort { return }
+
+                    // Prefer fast local SSD copy when available (`.both` mode), fallback to source card
+                    let resolvedSourceURL: URL = {
+                        if let localURL = localSourceOverrides[src.relPath],
+                           FileManager.default.fileExists(atPath: localURL.path) {
+                            return localURL
+                        }
+                        return sourceRoot.appendingPathComponent(src.relPath)
+                    }()
+
+                    let workerRunner = (concurrency == 1) ? runner : TranscodeRunner()
+                    if workerRunner !== runner {
+                        runner.registerChildRunner(workerRunner)
+                    }
+
+                    let globalDisplayIdx = completedBeforeGroup + localIdx + 1
+                    let msg = "输出 -709- [\(globalDisplayIdx)/\(totalCount)] \(src.fileName) (\(csLabel))"
+
+                    groupLock.lock()
+                    let startOverall = (Double(completedBeforeGroup) + clipFractions.reduce(0, +)) / Double(totalCount)
+                    groupLock.unlock()
+                    progress?(startOverall, msg)
+
+                    let tcOpts = TranscodeOptions(
+                        codecPreset: codec,
+                        format: codec.defaultContainer,
+                        grading: grading,
+                        outputDir: partialURL
+                    )
+
+                    do {
+                        _ = try workerRunner.transcode(sourceURL: resolvedSourceURL, options: tcOpts) { p in
+                            groupLock.lock()
+                            clipFractions[localIdx] = p.fraction
+                            let now = Date()
+                            let shouldFire = now.timeIntervalSince(lastEmit) >= 0.10 || p.fraction >= 0.999
+                            if shouldFire { lastEmit = now }
+                            let overall = (Double(completedBeforeGroup) + clipFractions.reduce(0, +)) / Double(totalCount)
+                            groupLock.unlock()
+                            if shouldFire {
+                                progress?(overall, msg)
+                            }
+                        }
+                        groupLock.lock()
+                        clipFractions[localIdx] = 1.0
+                        groupSucceeded += 1
+                        doneCount += 1
+                        let finOverall = (Double(completedBeforeGroup) + clipFractions.reduce(0, +)) / Double(totalCount)
+                        groupLock.unlock()
+                        progress?(finOverall, msg)
+                    } catch TranscodeError.cancelled {
+                        groupLock.lock()
+                        groupCancelled = true
+                        groupLock.unlock()
+                    } catch {
+                        groupLock.lock()
+                        clipFractions[localIdx] = 1.0
+                        groupFailed += 1
+                        failCount += 1
+                        groupLock.unlock()
+                    }
                 }
-                processedIndex += 1
             }
+
+            grp.wait()
+            runner.clearChildRunners()
+            if groupCancelled { cancelled = true }
+            completedBeforeGroup += groupCount
 
             if cancelled && groupSucceeded == 0 {
                 try? fm.removeItem(at: partialURL)

@@ -181,7 +181,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s2Modal.recognizedScans = [canonScan]
             s2Modal.selectedScanPaths = ["/Volumes/CANON_DC"]
             s2Modal.importVideoExportMode = .both
-            s2Modal.importTranscodeCodec = .prores422
+            s2Modal.importTranscodeCodec = .vtH265_10bit
             if !renderModalSnapshot(s2Modal, to: "\(target)/v15_tab1_import_modal.png") { ok = false }
 
             // 3. Multiple Connected Devices during Verification + 709 Restoration
@@ -268,6 +268,131 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             s6.videoDyeProgress = 0.48
             s6.videoDyeStatusText = "[2/3] 正在染色 DJI_0008.MP4 (Kodak Portra 400 · 90%)..."
             if !renderSnapshot(s6, to: "\(target)/v15_tab3_lut_video.png") { ok = false }
+
+            // 7. v1.6.0 Tab 1 Dual-Copy Circular Gauge + Multi-Destination Presets
+            let s7 = AppState()
+            s7.isSnapshotPreview = true
+            s7.activeTab = .ditImport
+            s7.recognizedScans = [canonScan, pocketScan]
+            s7.selectedScanPaths = [canonScan.rootPath, pocketScan.rootPath]
+            s7.noteText = "阳朔外拍"
+            s7.destURL = URL(fileURLWithPath: "/Volumes/SSD_A_Master/2026_Import")
+            s7.extraDestURLs = [URL(fileURLWithPath: "/Volumes/RAID_B_Backup/2026_Import")]
+            let presetSample = DestinationPreset(name: "外拍双盘同步", paths: [s7.destURL.path, s7.extraDestURLs[0].path])
+            s7.destinationPresets = [presetSample]
+            s7.activeDestinationPresetID = presetSample.id
+            s7.hashAlgorithm = .sha256
+            s7.isJobRunning = true
+            s7.currentStage = .copying
+            s7.copyDestCount = 2
+            s7.perDestProgress = [0.76, 0.68]
+            s7.perDestSpeedMBps = [428.5, 391.2]
+            s7.totalSpeedMBps = 819.7
+            s7.copyRetryCount = 1
+            s7.copiedCount = 18
+            s7.totalFiles = 24
+            s7.verifiedCount = 17
+            s7.statusMessage = "双盘同步拷贝中（SHA-256 实时比对 · 自动重拷 1 次已恢复）"
+            s7.resumableJobs = []
+            s7.history = [
+                TaskHistoryEntry(timestamp: Date(), deviceName: "A机-R5", note: "阳朔漓江", resultText: "完成（256文件 · 双盘 SHA-256）", status: .done)
+            ]
+            if !renderSnapshot(s7, to: "\(target)/v16_tab1_dualcopy.png") { ok = false }
+
+            // 8. v1.6.0 Tab 2 3-Scenario Customizable Transcode (Delivery Scenario)
+            let s8 = AppState()
+            s8.isSnapshotPreview = true
+            s8.activeTab = .transcode
+            s8.selectTranscodeScenario(.delivery)
+            s8.transcodeOptions.grading.inputSpace = .sonySLog3
+            s8.transcodeOptions.targetFPS = .fps25
+            s8.transcodeItems = [
+                TranscodeQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/FX3/C0012.MP4"), fileSizeBytes: 2_840_000_000, status: .done, progress: 1.0),
+                TranscodeQueueItem(sourceURL: URL(fileURLWithPath: "/Volumes/FX3/C0013.MP4"), fileSizeBytes: 1_960_000_000, status: .running, progress: 0.64)
+            ]
+            s8.isTranscoding = true
+            s8.transcodeOverallProgress = 0.82
+            s8.transcodeOverallText = "分发预览模式：H.265 10-bit · 18M · S-Log3 → Rec.709"
+            s8.transcodeFPS = 114.2
+            s8.transcodeETA = "00m11s"
+            if !renderSnapshot(s8, to: "\(target)/v16_tab2_scenarios.png") { ok = false }
+
+            // 9. v1.6.0 Report Export Sheet (Task PDF + Client Weekly PDF)
+            let s9 = AppState()
+            s9.isSnapshotPreview = true
+            s9.reportRecords = [
+                OffloadReportRecord(
+                    jobId: "JOB-2026-01",
+                    createdAt: Date().addingTimeInterval(-7200),
+                    completedAt: Date().addingTimeInterval(-6900),
+                    durationSeconds: 312.4,
+                    deviceName: "Sony A6700",
+                    volumeName: "SONY_SD_01",
+                    note: "阳朔漓江日出",
+                    status: .done,
+                    destinationPaths: ["/Volumes/SSD_A", "/Volumes/RAID_B"],
+                    committedFolders: ["/Volumes/SSD_A/A6700-20261203-slog3-阳朔漓江日出"],
+                    totalFiles: 128,
+                    verifiedFiles: 128,
+                    totalBytes: 68_400_000_000,
+                    averageSpeedMBps: 438.0,
+                    hashAlgorithm: .sha256,
+                    retryCount: 1,
+                    liveGeneratedCount: 0,
+                    rec709ExportedCount: 14
+                ),
+                OffloadReportRecord(
+                    jobId: "JOB-2026-02",
+                    createdAt: Date().addingTimeInterval(-3600),
+                    completedAt: Date().addingTimeInterval(-3400),
+                    durationSeconds: 185.0,
+                    deviceName: "DJI Pocket4",
+                    volumeName: "POCKET4",
+                    note: "阳朔古镇航拍",
+                    status: .done,
+                    destinationPaths: ["/Volumes/SSD_A", "/Volumes/RAID_B"],
+                    committedFolders: ["/Volumes/SSD_A/Pocket4-20261203-dlog-阳朔古镇航拍"],
+                    totalFiles: 64,
+                    verifiedFiles: 64,
+                    totalBytes: 34_200_000_000,
+                    averageSpeedMBps: 370.5,
+                    hashAlgorithm: .md5,
+                    retryCount: 0,
+                    liveGeneratedCount: 12,
+                    rec709ExportedCount: 8
+                )
+            ]
+            let reportRenderer = ImageRenderer(content: ReportExportSheet(state: s9))
+            reportRenderer.scale = 2.0
+            if let cg = reportRenderer.cgImage,
+               let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+                let p = "\(target)/v16_report_sheet.png"
+                try? png.write(to: URL(fileURLWithPath: p))
+                print("PREVIEW \(cg.width)x\(cg.height) -> \(p)")
+            } else {
+                ok = false
+            }
+
+            // 10. v2.1 Tab 4 Live Camera Preview (Sony α6700 USB Streaming + S-Log3.Cine -> Rec.709 Live CST)
+            let s10 = AppState()
+            s10.isSnapshotPreview = true
+            s10.isLivePreviewSelected = true
+            s10.liveInputColorSpace = .sonySLog3Cine
+            s10.liveCameraSources = [
+                LiveCameraSource(id: "usb-sony-a6700", name: "Sony ILCE-6700 (USB Streaming)"),
+                LiveCameraSource(id: "builtin-facetime", name: "FaceTime HD Camera")
+            ]
+            s10.liveCameraStatus = .idle
+            if !renderSnapshot(s10, to: "\(target)/v20_tab4_live_preview.png") { ok = false }
+
+            // 11. v2.1 Bottom-Left Settings & Archive Center
+            let s11 = AppState()
+            s11.isSnapshotPreview = true
+            s11.isSettingsSelected = true
+            s11.launchAtLoginEnabled = true
+            s11.hashAlgorithm = .md5
+            s11.reportRecords = s9.reportRecords
+            if !renderSnapshot(s11, to: "\(target)/v21_settings_center.png") { ok = false }
         }
     }
 
