@@ -21,9 +21,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1.0</string>
+    <string>3.5.0</string>
     <key>CFBundleVersion</key>
-    <string>10</string>
+    <string>19</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -32,6 +32,10 @@
     <true/>
     <key>NSRemovableVolumesUsageDescription</key>
     <string>用于只读扫描并安全拷贝相机存储卡（Sony / DJI / Canon / Fujifilm / Panasonic）中的影像素材。</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>用于采集您选定的相机和麦克风，在本机混音、录制或输出给直播软件。</string>
     <key>NSCameraUsageDescription</key>
     <string>用于在直播卡片内实时预览您选择的相机或 USB 摄像头画面。</string>
     <key>NSDesktopFolderUsageDescription</key>

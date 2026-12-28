@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "slug": "ditautoimport",
+  "name": "DITAutoImport",
+  "nameEn": "DITAutoImport",
+  "appType": "opensource",
+  "platform": "macos",
+  "sortOrder": 10,
+  "githubUrl": "https://github.com/Totechnology/DITAutoImport",
+  "cliInstall": "",
+  "tagline": "多盘安全导卡、实况照片、ProRes 转码与 LUT 调色。直播支持多机位切换、独立节目输出和 True Peak 混音。",
+  "taglineEn": "Offload to multiple drives, build Live Photos, transcode to ProRes and grade with LUTs. Switch cameras live with a clean Program output and True Peak metering.",
+  "icon": "icon.png",
+  "hero21x9": "hero-21x9.webp",
+  "featureQuad": [
+    {
+      "image": "quad-1.webp",
+      "isNew": true,
+      "versionTag": "v3.5.0 · 最新",
+      "versionTagEn": "v3.5.0 · NEW",
+      "title": "双机节目输出与 True Peak 混音",
+      "titleEn": "Dual-camera Program and True Peak metering",
+      "caption": "看清当前播出的机位，按需增删音频轨和 Aux。每轨显示 dBTP，点击红色爆音提示可定位到对应轨道。图中使用示例信号。",
+      "captionEn": "Monitor the on-air camera, add or remove input and Aux strips, and click a clip warning to find its source. Each meter reads in dBTP. Sample signals shown."
+    },
+    {
+      "image": "quad-2.webp",
+      "isNew": false,
+      "versionTag": "导卡安全",
+      "versionTagEn": "Offload",
+      "title": "源卡 100% 只读 · 多盘并发双拷与抽样重拷",
+      "titleEn": "100% Read-Only Multi-Drive Concurrent Offload",
+      "caption": "单次读卡并发写入多块备份盘，实时速率圆环显示，每满 3 GB 抽样校验遇到坏块自动重拷修复。",
+      "captionEn": "Concurrent multi-disk streaming with dual speed rings, 3 GB sampled MD5/SHA-256 verification & auto-retry."
+    },
+    {
+      "image": "quad-3.webp",
+      "isNew": false,
+      "versionTag": "胶片暗房",
+      "versionTagEn": "12 Film LUTs",
+      "title": "12 款富士 / 柯达 / 拍立得 120fps 卷帘调色台",
+      "titleEn": "12-Film-LUT 120fps Split-Wipe Grading Studio",
+      "caption": "内置 Classic Neg、Portra 400、Kodak 2383 等 33³ 3D LUT，支持照片（保留 EXIF）与视频批量染色及 .cube 导入。",
+      "captionEn": "Built-in Fujifilm, Kodak & Polaroid 33³ LUTs for RAW/HEIC/JPG photos and video with custom .cube import."
+    },
+    {
+      "image": "quad-4.webp",
+      "isNew": false,
+      "versionTag": "色彩与转码",
+      "versionTagEn": "CST & ProRes",
+      "title": "22 种厂商 Log 色彩还原与三大场景 ProRes 转码",
+      "titleEn": "22-Camera Log CST & Scenario ProRes Transcoder",
+      "caption": "ACES RGC + AgX 色彩管线还原 S-Log3 / D-Log M / C-Log3，内置代理制作、存档备份与分发预览三大预设。",
+      "captionEn": "ACES RGC + AgX color pipeline with one-click Proxy, Archive, and Delivery presets across Apple ProRes & H.265."
+    }
+  ],
+  "description": "## 安装与快速上手\n\n1. 下载 **Universal `.dmg` 安装包**（原生支持 Apple Silicon 与 Intel Mac，需 macOS 13.0+）。\n2. 双击挂载并将 **DITAutoImport.app** 拖入 **Applications（应用程序）**。\n3. 首次打开如遇 macOS Gatekeeper 提示「无法验证开发者」，在终端执行放行命令：\n\n```bash\nxattr -dr com.apple.quarantine /Applications/DITAutoImport.app\n```\n\n## 五大工作区\n\n- **导卡**：五大相机品牌（Sony / DJI / Canon / Fujifilm / Panasonic）自动识别与标准化建夹，大疆 `3.04s` 短片自动合成 iPhone 原生可长按实况照片，可导出 A4 矢量拷卡报告 PDF。\n- **还原**：内置代理 / 存档 / 分发三套工程预设，支持 Apple ProRes 全系列与 22 种相机 Log 色彩空间互转。\n- **LUT**：12 款大师胶片 LUT 120fps 左右滑动对比与批量照片/视频染色。\n- **直播**：最多四路机位实时监看、AFV 音画跟随切机（快捷键 `1–6`）、右下角 PGM 与独立节目窗同步显示。混音台可增删音频轨和 Aux，支持 Audio Unit 插件。各轨用 4 倍过采样测量真峰值，达到 0 dBTP 时红色提示约 2 秒。\n- **设置**：开机自启、校验策略、PDF 周报与废纸篓安全回滚脚本中心。",
+  "descriptionEn": "## Installation\n\n1. Download the **Universal `.dmg`** (Apple Silicon + Intel, macOS 13.0+).\n2. Drag **DITAutoImport.app** into **Applications**.\n3. If macOS Gatekeeper prompts on first launch, run:\n\n```bash\nxattr -dr com.apple.quarantine /Applications/DITAutoImport.app\n```\n\n## Five Native Workspaces\n\n- **Offload**: Auto-detects Sony / DJI / Canon / Fujifilm / Panasonic cards, synthesizes DJI `3.04s` clips into Apple Live Photos, and exports vector A4 offload PDF reports.\n- **Transcode & CST**: Proxy / Archive / Delivery presets with full Apple ProRes & 22-camera Log color space transforms.\n- **LUT Studio**: 12 built-in film 3D LUTs with 120fps split-wipe preview for RAW/JPG/HEIC photos and video.\n- **Live Switcher**: Multicam monitoring, AFV hotkeys (`1–6`), a synchronized Program tile and clean 9:16 or 16:9 output. Add or remove audio and Aux tracks, load Audio Unit effects and monitor 4× oversampled True Peak levels. A red warning stays visible for about two seconds at or above 0 dBTP.\n- **Settings**: Checksum policy, PDF reports, and safe rollback script archive.",
+  "releases": [
+    {
+      "version": "3.5.0",
+      "buildNumber": "19",
+      "platformLabel": "DMG",
+      "releaseDate": "2026-12-28T00:00:00.000Z",
+      "minSystem": "13.0",
+      "installerPath": "build/DITAutoImport-v3.5.0-Universal.dmg",
+      "changelog": "修复双机监看时节目输出灰屏。混音轨道更窄，可增删音频轨和 Aux，新增真峰值读数和爆音提示。",
+      "changelogEn": "Fixed a blank Program tile in dual-camera monitoring. Narrower mixer strips now support adding and removing audio and Aux tracks, with dBTP readouts and clip warnings."
+    },
+    {
+      "version": "3.4.0",
+      "buildNumber": "340",
+      "platformLabel": "DMG",
+      "releaseDate": "2026-12-25T00:00:00.000Z",
+      "minSystem": "13.0",
+      "installerPath": "build/DITAutoImport-v3.4.0-Universal.dmg",
+      "changelog": "- **专属虚拟声卡驱动「DIT 的声音采集」**：原创 48 kHz 立体声 AudioServerPlugIn 虚拟回环驱动，支持应用内一键安装/卸载与 0–300 ms 推流音画同步。\n- **零拷贝 Metal 4K→1080p 4:4:4 超采管线**：单遍 4×4 硬件双线性融合内核（Catmull-Rom / Mitchell / Lanczos-3 / Box）、33³ 四面体 LUT、±0.5 LSB 抖动与 4K 竖屏直裁超采。\n- **固定 30.000fps 节目时钟与 1:1 像素 `CAMetalLayer` 纯净窗口**：三路 4K30 实测 CPU 从 97.2% 降至 4.7%、内存从 1.99 GB 降至 66 MB、节目帧率从 7.11 fps 提升至 29.91 fps（0 丢帧），261 项自检全部通过。",
+      "changelogEn": "- **Native virtual audio driver (DIT Audio Capture)**: 48 kHz stereo AudioServerPlugIn with one-click install/uninstall and 0–300 ms stream A/V sync offset.\n- **Zero-copy Metal 4K->1080p 4:4:4 supersampling**: 1-pass bilinear Catmull-Rom / Mitchell / Lanczos-3 / Box kernels, 33³ tetrahedral LUT, TPDF dither & 4K direct portrait crop.\n- **Fixed 30.000fps clock & 1:1 CAMetalLayer output**: 3×4K30 CPU cut from 97.2% to 4.7%, RSS from 1.99 GB to 66 MB, program FPS raised from 7.11 to 29.91 fps (0 drops), 261/261 tests pass."
+    },
+    {
+      "version": "3.3.0",
+      "buildNumber": "330",
+      "platformLabel": "DMG",
+      "releaseDate": "2026-12-22T00:00:00.000Z",
+      "minSystem": "13.0",
+      "installerPath": "build/DITAutoImport-v3.3.0-Universal.dmg",
+      "changelog": "- **背景音乐引用式播放列表**：不拷贝原音频文件，支持切歌与顺序/单曲循环/列表循环。\n- **第三方实时音效插件宿主（Inserts A–D）**：原生加载 FabFilter、iZotope RX 11、Waves 等 AU 插件并持久化状态。\n- **自定义音频轨 & Pro Tools 风格 Aux 辅助轨**：支持子总线路由与多路后推子 Sends。\n- **抖音直播伴侣开播保护与就绪检查**：防休眠/防 App Nap，246 项自检全部通过。",
+      "changelogEn": "- **Reference BGM playlist**: Plays local audio in place without file duplication.\n- **Native Audio Unit plugin host (Inserts A–D)**: Real-time FabFilter / iZotope RX / Waves AU hosting with state save.\n- **Custom audio tracks & Pro Tools-style Aux buses** with post-fader Sends.\n- **Live broadcast sleep protection & readiness checks** (246/246 self-tests pass)."
+    },
+    {
+      "version": "3.2.0",
+      "buildNumber": "320",
+      "platformLabel": "DMG",
+      "releaseDate": "2026-12-21T00:00:00.000Z",
+      "minSystem": "13.0",
+      "installerPath": "build/DITAutoImport-v3.2.0-Universal.dmg",
+      "changelog": "- **三机位音画跟随（AFV）与导播快捷键**：`1/2/3` 音画联动切机、`4/5/6` 纯切画面、`J/K/L` 叠加静音与耳机独听。\n- **五轨并排调音台与独立耳机监听总线（Cue）**。",
+      "changelogEn": "- **3-camera Audio-Follow-Video (AFV) & switcher hotkeys** (`1–6`, `J/K/L`).\n- **5-channel mixer & isolated headphone Cue bus**."
+    },
+    {
+      "version": "3.1.0",
+      "buildNumber": "310",
+      "platformLabel": "DMG",
+      "releaseDate": "2026-12-21T00:00:00.000Z",
+      "minSystem": "13.0",
+      "installerPath": "build/DITAutoImport-v3.1.0-Universal.dmg",
+      "changelog": "- 修正 USB 摄像设备竖屏格式优先级问题，支持预览中单机位无损切换 1080p / 4K 与 UHD MOV 录制。",
+      "changelogEn": "- Fixed USB camera landscape negotiation; added per-camera 1080p/4K live toggle & UHD MOV recording."
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AppKit
 import DITCore
 
@@ -107,18 +108,20 @@ struct MainWindowView: View {
             }
             if state.isLivePreviewSelected {
                 switch state.liveCameraStatus {
-                case .running(let camID):
-                    let camName = state.liveCameraSources.first(where: { $0.id == camID })?.name ?? "相机"
-                    return ("直播中 · \(camName)", LinenTheme.sage)
+                case .running:
+                    let size = state.liveVideoGeometry
+                    let monitor = size.isPortrait ? "竖屏监看" : "监看中"
+                    let status = state.isLiveOutputWindowOpen ? "纯净输出已开启" : "\(size.pixelWidth) × \(size.pixelHeight)"
+                    return ("\(monitor) · \(status)", LinenTheme.sage)
                 case .starting:
                     return ("正在连接相机…", LinenTheme.clay)
                 case .requestingPermission:
                     return ("等待摄像头授权", LinenTheme.ochre)
                 case .failed:
-                    return ("直播连接异常", LinenTheme.rose)
+                    return ("相机连接异常", LinenTheme.rose)
                 case .idle:
                     return (
-                        state.liveCameraSources.isEmpty ? "直播 · 未检测到相机" : "直播就绪 · \(state.liveCameraSources.count) 台视频源",
+                        state.liveCameraSources.isEmpty ? "未检测到相机" : "可用视频源 · \(state.liveCameraSources.count) 路",
                         state.liveCameraSources.isEmpty ? LinenTheme.ink3 : LinenTheme.sage
                     )
                 }
@@ -271,7 +274,7 @@ struct MainWindowView: View {
                 .padding(.horizontal, 7)
 
                 VStack(spacing: 2) {
-                    Text("v2.1")
+                    Text("v\(AppState.versionLabel)")
                         .font(DITFont.semibold(10))
                         .foregroundColor(LinenTheme.ink2.opacity(0.85))
                     Text("暖瓷白")

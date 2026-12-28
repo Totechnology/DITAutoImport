@@ -98,8 +98,8 @@ public enum ColorSpaceProfile: String, CaseIterable, Codable, Identifiable, Send
         case .sonySLog3Cine: return "Sony S-Log3 / S-Gamut3.Cine"
         case .sonySLog3: return "Sony S-Log3 / S-Gamut3"
         case .sonySLog2: return "Sony S-Log2 / S-Gamut"
-        case .djiDLogM: return "DJI D-Log M (Pocket 3/4 · Action)"
-        case .djiDLog: return "DJI D-Log / D-Gamut"
+        case .djiDLogM: return "DJI D-Log M (Pocket 3 · Action)"
+        case .djiDLog: return "DJI D-Log / D-Gamut (Pocket 4)"
         case .canonCLog3: return "Canon C-Log3 / Cinema Gamut"
         case .canonCLog2: return "Canon C-Log2 / Cinema Gamut"
         case .canonCLog: return "Canon C-Log / BT.709"
@@ -177,6 +177,7 @@ public enum ColorSpaceProfile: String, CaseIterable, Codable, Identifiable, Send
         case .sony: return .sonySLog3Cine
         case .dji:
             let m = (modelToken ?? "").uppercased()
+            if m.filter({ $0.isLetter || $0.isNumber }).contains("POCKET4") { return .djiDLog }
             if m.contains("POCKET") || m.contains("ACTION") || m.contains("AIR3") || m.contains("MINI4") {
                 return .djiDLogM
             }
@@ -487,35 +488,47 @@ public enum ColorPipeline {
     }
 
     // 5. DJI D-Log & D-Log M
+    /// DJI D-Log (DJI Cinema Color System whitepaper, Rev 1.0 / X9 revision).
+    /// Forward: out = 6.025*in + 0.0929 (in <= 0.0078); otherwise log10(in*0.9892 + 0.0108)*0.256663 + 0.584555.
+    /// The 0.584555 offset is what puts 18% grey at code 0.3987 (10-bit 408) and 4200% at 1.0.
     public static func dlogToLinear(_ y: Double) -> Double {
         if y <= 0.14 {
             return (y - 0.0929) / 6.025
         }
-        return (pow(10.0, (y - 0.389616) / 0.256663) - 0.0108) / 0.9892
+        return (pow(10.0, 3.89616 * y - 2.27752) - 0.0108) / 0.9892
     }
 
     public static func linearToDLog(_ x: Double) -> Double {
         if x <= 0.0078 {
             return 6.025 * x + 0.0929
         }
-        return log10(x * 0.9892 + 0.0108) * 0.256663 + 0.389616
+        return log10(x * 0.9892 + 0.0108) * 0.256663 + 0.584555
     }
 
-    /// DJI D-Log M (invertible Log curve modeled on DJI Pocket 3/4 & Action 4/5 10-bit Log-M: 0.18 -> ~0.39)
+    // DJI D-Log M — DJI never published the curve. These constants are Thatcher Freeman's
+    // empirical fit to recorded DJI Pocket 3 D-Log M clips (`dwg-transforms` RCM IDTs),
+    // the same fit the Resolve community uses for Pocket / Action / Mini bodies.
+    // 18% grey lands at encoded 0.4000, signal 1.0 decodes to ~2.47 scene-linear.
+    private static let dlogMXShift = -2.428226947784424
+    private static let dlogMYShift = 0.9327186346054077
+    private static let dlogMScale = 5.612990379333496
+    private static let dlogMSlope = 1.0151796340942383
+    private static let dlogMSlope2 = 1.8734303712844849
+    private static let dlogMIntercept = 0.5178895592689514
+    private static let dlogMCut = 0.6034245491027832
+    private static let dlogMMidGrayScale = 0.18 / 12.4054
+
     public static func dlogMToLinear(_ y: Double) -> Double {
-        let a = 0.988, b = 0.012, c = 0.255, d = 0.418, cut = 0.125, slope = 5.4
-        if y < cut {
-            return (y - 0.090) / slope
-        }
-        return (pow(10.0, (y - d) / c) - b) / a
+        let tmp = pow(2.0, y * dlogMScale + dlogMYShift) + dlogMXShift
+        let out = tmp < dlogMCut ? (tmp * dlogMSlope + dlogMIntercept) : (tmp * dlogMSlope2)
+        return out * dlogMMidGrayScale
     }
 
     public static func linearToDLogM(_ x: Double) -> Double {
-        let a = 0.988, b = 0.012, c = 0.255, d = 0.418, linCut = 0.00648, slope = 5.4
-        if x < linCut {
-            return slope * x + 0.090
-        }
-        return c * log10(max(1e-6, a * x + b)) + d
+        let out = x / dlogMMidGrayScale
+        let tmp = out >= (dlogMCut * dlogMSlope2) ? (out / dlogMSlope2) : ((out - dlogMIntercept) / dlogMSlope)
+        let arg = max(1e-9, tmp - dlogMXShift)
+        return (log2(arg) - dlogMYShift) / dlogMScale
     }
 
     // 6. Canon C-Log3, C-Log2, C-Log
@@ -673,7 +686,7 @@ public enum ColorPipeline {
         let r0 = -0.05641088, rt = 0.01, c = 47.28711236, beta = 0.00964052, gamma = 0.08550479, delta = 0.69336945
         let pt = c * pow(rt - r0, 2.0)
         if y < pt {
-            return -sqrt(max(0.0, y) / c) + r0
+            return sqrt(max(0.0, y) / c) + r0
         }
         return pow(2.0, (y - delta) / gamma) - beta
     }
@@ -801,6 +814,7 @@ public enum ColorPipeline {
         case sGamut3Cine
         case sGamut3
         case djiDGamut
+        case djiDLogM
         case canonCinemaGamut
         case bt2020
         case vGamut
@@ -824,6 +838,10 @@ public enum ColorPipeline {
                 return RGBPrimaries(rx: 0.7300, ry: 0.2800, gx: 0.1400, gy: 0.8550, bx: 0.1000, by: -0.0500, wx: 0.3127, wy: 0.3290)
             case .djiDGamut:
                 return RGBPrimaries(rx: 0.7100, ry: 0.3100, gx: 0.2100, gy: 0.8800, bx: 0.0900, by: -0.0800, wx: 0.3127, wy: 0.3290)
+            case .djiDLogM:
+                // Estimated D-Log M primaries (Thatcher Freeman, fitted to a ColorChecker mini on Pocket 3).
+                // D-Log M is NOT Rec.709 — treating it as 709 is what makes the restored image look wrong.
+                return RGBPrimaries(rx: 0.74975796, ry: 0.27494141, gx: 0.23212818, gy: 0.67973281, bx: 0.14171257, by: -0.08093975, wx: 0.3127, wy: 0.3290)
             case .canonCinemaGamut:
                 return RGBPrimaries(rx: 0.7400, ry: 0.2700, gx: 0.1700, gy: 1.1400, bx: 0.0800, by: -0.1000, wx: 0.3127, wy: 0.3290)
             case .bt2020:
@@ -847,11 +865,12 @@ public enum ColorPipeline {
 
     private static func gamut(for profile: ColorSpaceProfile) -> Gamut {
         switch profile {
-        case .rec709, .linear, .canonCLog, .djiDLogM: return .rec709
+        case .rec709, .linear, .canonCLog: return .rec709
         case .displayP3: return .displayP3
         case .sonySLog3Cine: return .sGamut3Cine
         case .sonySLog3, .sonySLog2: return .sGamut3
         case .djiDLog: return .djiDGamut
+        case .djiDLogM: return .djiDLogM
         case .canonCLog3, .canonCLog2: return .canonCinemaGamut
         case .fujiFLog2, .fujiFLog, .appleLog, .nikonNLog: return .bt2020
         case .panasonicVLog: return .vGamut
@@ -920,13 +939,90 @@ public enum ColorPipeline {
         return mDstInv.mul(cat.mul(mSrc))
     }
 
-    private static func filmicShoulder(_ x: Double) -> Double {
-        if x <= 0.0 { return 0.0 }
-        let pivot = 0.18
-        if x <= pivot { return x }
-        let over = x - pivot
-        let head = 1.0 - pivot
-        return pivot + (over / (1.0 + over / head))
+    static func liveMatrix(from input: ColorSpaceProfile, to output: ColorSpaceProfile) -> (SIMD3<Double>) -> SIMD3<Double> {
+        let m = conversionMatrix(from: gamut(for: input), to: gamut(for: output))
+        return { rgb in
+            let (r,g,b) = m.mulVec(rgb.x, rgb.y, rgb.z)
+            return SIMD3(r, g, b)
+        }
+    }
+
+    // MARK: - Rendering Transform (ACES Reference Gamut Compression + AgX Base)
+
+    /// ACES Reference Gamut Compression (S-2021-001) parameters, applied in ACEScg / AP1.
+    /// Compresses distance-from-achromatic instead of clipping channels, so out-of-gamut
+    /// saturated colours keep their hue instead of skewing into neon primaries.
+    private static let rgcThreshold: (Double, Double, Double) = (0.815, 0.803, 0.880)
+    private static let rgcLimit: (Double, Double, Double) = (1.147, 1.264, 1.312)
+    private static let rgcPower: Double = 1.2
+
+    private static func rgcCompressDistance(_ dist: Double, limit: Double, threshold: Double) -> Double {
+        if dist < threshold { return dist }
+        let scl = (limit - threshold) / pow(pow((1.0 - threshold) / (limit - threshold), -rgcPower) - 1.0, 1.0 / rgcPower)
+        let nd = (dist - threshold) / scl
+        return threshold + scl * nd / pow(1.0 + pow(nd, rgcPower), 1.0 / rgcPower)
+    }
+
+    private static func gamutCompressAP1(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
+        let ach = max(r, max(g, b))
+        guard ach > 1e-9 else { return (r, g, b) }
+        let absAch = abs(ach)
+        let cr = rgcCompressDistance((ach - r) / absAch, limit: rgcLimit.0, threshold: rgcThreshold.0)
+        let cg = rgcCompressDistance((ach - g) / absAch, limit: rgcLimit.1, threshold: rgcThreshold.1)
+        let cb = rgcCompressDistance((ach - b) / absAch, limit: rgcLimit.2, threshold: rgcThreshold.2)
+        return (ach - cr * absAch, ach - cg * absAch, ach - cb * absAch)
+    }
+
+    /// AgX inset matrix (Rec.2020 linear -> AgX base). Rows sum to 1 so neutrals stay neutral.
+    private static let agxInset = Mat3(m: (
+        0.856627153315983, 0.0951212405381588, 0.0482516061458583,
+        0.137318972929847, 0.761241990602591, 0.101439036467562,
+        0.11189821299995, 0.0767994186031903, 0.811302368396859
+    ))
+
+    /// AgX outset matrix (AgX base -> Rec.709 display, applied in the AgX encoded domain).
+    private static let agxOutset = Mat3(m: (
+        1.1271005818144368, -0.11060664309660323, -0.016493938717834573,
+        -0.1413297634984383, 1.157823702216272, -0.016493938717834257,
+        -0.14132976349843826, -0.11060664309660294, 1.2519364065950405
+    ))
+
+    private static let agxMinEV: Double = -12.47393
+    private static let agxMaxEV: Double = 4.026069
+
+    /// AgX default contrast approximation (6th order fit of the AgX base sigmoid).
+    private static func agxContrast(_ x: Double) -> Double {
+        let x2 = x * x
+        let x4 = x2 * x2
+        return 15.5 * x4 * x2
+            - 40.14 * x4 * x
+            + 31.96 * x4
+            - 6.868 * x2 * x
+            + 0.4298 * x2
+            + 0.1191 * x
+            - 0.00232
+    }
+
+    private static func agxLogEncode(_ v: Double) -> Double {
+        let ev = log2(max(v, 1e-10))
+        let t = min(1.0, max(0.0, (ev - agxMinEV) / (agxMaxEV - agxMinEV)))
+        return min(1.0, max(0.0, agxContrast(t)))
+    }
+
+    /// Rec.2020 scene-linear -> Rec.709 display-linear through the AgX base rendering transform.
+    /// AgX keeps mid grey where a video pipeline expects it, adds a real toe (camera log is flat)
+    /// and desaturates highlights along a path to white instead of clipping per channel.
+    private static func agxRenderToDisplayLinear(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
+        let (ir, ig, ib) = agxInset.mulVec(r, g, b)
+        let (er, eg, eb) = (agxLogEncode(ir), agxLogEncode(ig), agxLogEncode(ib))
+        let (or, og, ob) = agxOutset.mulVec(er, eg, eb)
+        // AgX output is display-encoded (~gamma 2.2); linearize so the caller can re-encode
+        // with the target display's own OETF (Rec.709 / sRGB).
+        return (
+            pow(min(1.0, max(0.0, or)), 2.2),
+            pow(min(1.0, max(0.0, og)), 2.2),
+            pow(min(1.0, max(0.0, ob)), 2.2)
+        )
     }
 
     // MARK: - Cube Generation & Blending
@@ -948,8 +1044,14 @@ public enum ColorPipeline {
         let totalFloats = dim * dim * dim * 4
         var floats = [Float](repeating: 1.0, count: totalFloats)
 
-        let matrix = conversionMatrix(from: gamut(for: input), to: gamut(for: output))
-        let shouldRolloff = applyToneMapping && input.isLogSpace && output.isDisplayReferred
+        // Log -> display goes through the full rendering transform:
+        // camera linear -> AP1 -> ACES RGC -> Rec.2020 -> AgX -> Rec.709 display -> output gamut.
+        let useRenderingTransform = applyToneMapping && input.isLogSpace && output.isDisplayReferred
+        let inputToAP1 = conversionMatrix(from: gamut(for: input), to: .acesAP1)
+        let ap1ToRec2020 = conversionMatrix(from: .acesAP1, to: .bt2020)
+        let rec709ToOutput = conversionMatrix(from: .rec709, to: gamut(for: output))
+        let plainMatrix = conversionMatrix(from: gamut(for: input), to: gamut(for: output))
+        let clipPlain = (output == .rec709 || output == .displayP3 || output == .linear)
 
         floats.withUnsafeMutableBufferPointer { outBuf in
             guard let basePtr = outBuf.baseAddress else { return }
@@ -967,15 +1069,20 @@ public enum ColorPipeline {
                         let fr = Double(rIdx) / Double(dim - 1)
                         let lr = toLinear(fr, profile: input)
 
-                        var (mr, mg, mb) = matrix.mulVec(lr, lg, lb)
-                        if shouldRolloff {
-                            mr = filmicShoulder(max(0.0, mr))
-                            mg = filmicShoulder(max(0.0, mg))
-                            mb = filmicShoulder(max(0.0, mb))
-                        } else if output == .rec709 || output == .displayP3 || output == .linear {
-                            mr = max(0.0, mr)
-                            mg = max(0.0, mg)
-                            mb = max(0.0, mb)
+                        var (mr, mg, mb): (Double, Double, Double)
+                        if useRenderingTransform {
+                            let (ar, ag, ab) = inputToAP1.mulVec(lr, lg, lb)
+                            let (cr, cg, cb) = gamutCompressAP1(ar, ag, ab)
+                            let (tr, tg, tb) = ap1ToRec2020.mulVec(cr, cg, cb)
+                            let (dr, dg, db) = agxRenderToDisplayLinear(tr, tg, tb)
+                            (mr, mg, mb) = rec709ToOutput.mulVec(dr, dg, db)
+                        } else {
+                            (mr, mg, mb) = plainMatrix.mulVec(lr, lg, lb)
+                            if clipPlain {
+                                mr = max(0.0, mr)
+                                mg = max(0.0, mg)
+                                mb = max(0.0, mb)
+                            }
                         }
 
                         let idx = rowBase + rIdx * 4

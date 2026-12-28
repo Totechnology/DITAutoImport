@@ -1,460 +1,515 @@
 import AppKit
-import AVFoundation
 import QuartzCore
 import SwiftUI
 import DITCore
 
 struct LivePreviewView: View {
     @ObservedObject var state: AppState
-    @State private var selectedCameraID: String = ""
-    @State private var showFramingGrid: Bool = false
+    var body: some View { StudioPanel(studio:state.studio,snapshot:state.isSnapshotPreview) }
+}
 
-    private var activeRunningCameraID: String? {
-        if case .running(let id) = state.liveCameraStatus { return id }
-        return nil
-    }
+private enum StudioTab: String, CaseIterable {
+    case camera = "机位", color = "调色", audio = "混音", output = "输出"
+}
 
-    private var activeStartingCameraID: String? {
-        if case .starting(let id) = state.liveCameraStatus { return id }
-        return nil
+struct StudioKey: ButtonStyle {
+    var active = false
+    @Environment(\.isEnabled) var enabled
+    func makeBody(configuration:Configuration) -> some View {
+        configuration.label.font(.system(size:12,weight:.medium)).lineLimit(1)
+            .foregroundColor(active ? LinenTheme.paperRim : LinenTheme.ink)
+            .padding(.horizontal,11).frame(height:30)
+            .background(active ? LinenTheme.clay : LinenTheme.surfaceLo,in:RoundedRectangle(cornerRadius:8))
+            .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(active ? LinenTheme.clayDeep.opacity(0.3) : LinenTheme.hair))
+            .opacity(!enabled ? 0.42 : configuration.isPressed ? 0.72 : 1)
     }
+}
 
-    private var isBusyOrRunning: Bool {
-        switch state.liveCameraStatus {
-        case .requestingPermission, .starting, .running:
-            return true
-        case .idle, .failed:
-            return false
-        }
-    }
-
-    private var selectedCameraName: String {
-        if let found = state.liveCameraSources.first(where: { $0.id == selectedCameraID }) {
-            return found.name
-        }
-        return state.liveCameraSources.isEmpty ? "未检测到相机 / 摄像头" : "请选择视频输入源"
-    }
+private struct StudioPanel: View {
+    @ObservedObject var studio: LiveStudio
+    let snapshot: Bool
+    @State private var tab = StudioTab.camera
+    @State private var audioSelection: LiveTrackRef = .master
+    @GestureState private var comparing = false
+    @State private var compareID: Int?
+    private var i:Int { studio.selected }
+    private var slots:[Int] { [0,1,2,studio.fourth ? 3 : 4] }
+    private var programIndex:Int { studio.scene.primary }
+    private var insetOptions:[Int] { studio.active.filter { $0 != programIndex } }
 
     var body: some View {
-        VStack(spacing: 14) {
-            controlHeaderCard
-            monitorViewportCard
-        }
-        .padding(20)
-        .onAppear {
-            syncSelectedCamera(with: state.liveCameraSources)
-        }
-        .onChange(of: state.liveCameraSources) { sources in
-            syncSelectedCamera(with: sources)
-        }
-    }
-
-    // MARK: - Top Glazed Porcelain Control Bar
-
-    private static let liveCSTProfiles: [ColorSpaceProfile] = [
-        .rec709,
-        .sonySLog3Cine,
-        .sonySLog3,
-        .sonySLog2,
-        .djiDLogM,
-        .djiDLog,
-        .canonCLog3,
-        .canonCLog2,
-        .canonCLog,
-        .fujiFLog2,
-        .fujiFLog,
-        .panasonicVLog,
-        .appleLog,
-        .arriLogC4,
-        .arriLogC3,
-        .redLog3G10,
-        .nikonNLog,
-        .bmdFilmGen5
-    ]
-
-    private var liveCSTDisplayLabel: String {
-        if state.liveInputColorSpace == .rec709 {
-            return "灰片转换：直出 Rec.709"
-        }
-        return "\(state.liveInputColorSpace.shortBadge) → Rec.709"
-    }
-
-    private var controlHeaderCard: some View {
-        let cameraOptions: [BraunDropdownOption<String>] = state.liveCameraSources.isEmpty
-            ? [BraunDropdownOption(value: "", title: "未发现可用相机（请开启相机 USB 串流）")]
-            : state.liveCameraSources.map { src in
-                let isExt = !src.name.localizedCaseInsensitiveContains("FaceTime")
-                return BraunDropdownOption(
-                    value: src.id,
-                    title: src.name,
-                    badge: isExt ? "外接相机" : "内置"
-                )
-            }
-
-        let cstOptions: [BraunDropdownOption<ColorSpaceProfile>] = Self.liveCSTProfiles.map { profile in
-            if profile == .rec709 {
-                return BraunDropdownOption(value: profile, title: "原片直出（不挂载 CST）", badge: "Rec.709")
-            }
-            return BraunDropdownOption(
-                value: profile,
-                title: profile.displayName,
-                badge: "→ 709"
-            )
-        }
-
-        let badge = statusBadgeInfo
-        let hasActiveCST = state.liveInputColorSpace != .rec709
-
-        return HStack(spacing: 9) {
-            HStack(spacing: 9) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(badge.bg)
-                        .frame(width: 34, height: 34)
-                    Image(systemName: activeRunningCameraID != nil ? "video.fill" : "video")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(badge.fg)
+        HStack(spacing:16) {
+            VStack(spacing:12) {
+                topBar
+                if tab == .audio {
+                    monitorRow
+                    MixerBank(studio:studio,selected:$audioSelection)
+                } else {
+                    stage
                 }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 7) {
-                        Text("相机实时监看")
-                            .font(DITFont.semibold(14))
-                            .foregroundColor(LinenTheme.ink)
-                        LinenChip(
-                            text: badge.label,
-                            fg: badge.fg,
-                            bg: badge.bg,
-                            dot: badge.dot
-                        )
+                switcher
+                HStack(spacing:8) {
+                    Image(systemName:"info.circle")
+                    Text(studio.notice).lineLimit(1).help(studio.notice)
+                    Spacer(minLength:4)
+                    if studio.recording { Label("录制中",systemImage:"record.circle.fill").foregroundColor(LinenTheme.roseText) }
+                    if studio.mixing {
+                        TrackOverloadWarning(display: studio.meters, studio: studio) { ref in
+                            audioSelection = ref
+                            tab = .audio
+                        }.layoutPriority(1)
+                        Button { audioSelection = .master; tab = .audio } label: {
+                            LevelBars(display:studio.meters,track:nil,compact:true).frame(width:205)
+                        }.buttonStyle(.plain).help("查看主混音真峰值").layoutPriority(1)
                     }
-                    Text(hasActiveCST ? "已挂载 Metal 实时色彩空间还原（\(state.liveInputColorSpace.shortBadge) → Rec.709）" : "支持 USB 串流 / 采集卡灰片实时挂载 Log → Rec.709 还原")
-                        .font(DITFont.regular(11))
-                        .foregroundColor(hasActiveCST ? LinenTheme.clay : LinenTheme.ink2)
-                        .lineLimit(1)
-                }
+                }.font(.system(size:11)).foregroundColor(LinenTheme.ink2).frame(height:18)
             }
-
-            Spacer(minLength: 6)
-
-            // Camera Picker Dropdown
-            BraunDropdown(
-                displayValue: selectedCameraName,
-                selection: selectedCameraID,
-                options: cameraOptions,
-                style: .formField,
-                isDisabled: state.liveCameraSources.isEmpty,
-                isSnapshotPreview: state.isSnapshotPreview,
-                popoverWidth: 280
-            ) { pickedID in
-                guard !pickedID.isEmpty else { return }
-                selectedCameraID = pickedID
-                if isBusyOrRunning, activeRunningCameraID != pickedID, activeStartingCameraID != pickedID {
-                    state.onStartLivePreview?(pickedID)
-                }
-            }
-            .frame(width: 196)
-
-            // Real-Time Log -> Rec.709 CST Picker Dropdown
-            BraunDropdown(
-                displayValue: liveCSTDisplayLabel,
-                selection: state.liveInputColorSpace,
-                options: cstOptions,
-                style: .formField,
-                isDisabled: false,
-                isSnapshotPreview: state.isSnapshotPreview,
-                popoverWidth: 310
-            ) { profile in
-                state.onSetLiveColorSpace?(profile)
-            }
-            .frame(width: 184)
-
-            if hasActiveCST {
-                // Hold-to-Compare Raw Log button (press = raw flat Log, release = live Rec.709 CST)
-                HStack(spacing: 4) {
-                    Image(systemName: state.liveBypassCST ? "eye.fill" : "eye")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text(state.liveBypassCST ? "原灰片" : "按住灰片")
-                        .font(DITFont.medium(11.5))
-                        .lineLimit(1)
-                }
-                .foregroundColor(state.liveBypassCST ? Color.white : LinenTheme.ink)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(state.liveBypassCST ? LinenTheme.clay : LinenTheme.surface)
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().strokeBorder(state.liveBypassCST ? LinenTheme.clay : LinenTheme.hair, lineWidth: 1)
-                )
-                .contentShape(Capsule())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            if !state.liveBypassCST { state.onSetLiveBypassCST?(true) }
+            VStack(spacing:14) {
+                HStack(spacing:2) {
+                    ForEach(StudioTab.allCases,id:\.self) { p in
+                        Button { tab = p } label: {
+                            Text(p.rawValue).font(.system(size:13,weight:p == tab ? .semibold : .medium))
+                                .frame(maxWidth:.infinity).frame(height:30)
+                                .foregroundColor(p == tab ? LinenTheme.clayDeep : LinenTheme.ink2)
+                                .background(p == tab ? LinenTheme.surface : .clear,in:RoundedRectangle(cornerRadius:7))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(3).background(LinenTheme.sunken,in:RoundedRectangle(cornerRadius:10))
+                ScrollView(showsIndicators:true) {
+                    VStack(alignment:.leading,spacing:13) {
+                        switch tab {
+                        case .camera: cameraPanel
+                        case .color: colorPanel
+                        case .audio: MixerInspector(studio:studio,selected:$audioSelection)
+                        case .output: outputPanel
                         }
-                        .onEnded { _ in
-                            state.onSetLiveBypassCST?(false)
-                        }
-                )
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,2).padding(.bottom,10)
+                }.id(tab == .audio ? "mix-\(String(describing: audioSelection))" : tab.rawValue)
             }
-
-            NanoButton("刷新", systemImage: "arrow.clockwise", variant: .secondary, fullWidth: false) {
-                state.onRefreshLiveCameras?()
-            }
-
-            NanoButton(
-                "构图线",
-                systemImage: "squareshape.split.3x3",
-                variant: .secondary,
-                fullWidth: false,
-                statusDotColor: showFramingGrid ? LinenTheme.clay : nil
-            ) {
-                showFramingGrid.toggle()
-            }
-
-            if isBusyOrRunning {
-                if let runningID = activeRunningCameraID,
-                   !selectedCameraID.isEmpty,
-                   runningID != selectedCameraID {
-                    NanoButton("切换画面", systemImage: "arrow.triangle.2.circlepath", variant: .primary, fullWidth: false) {
-                        state.onStartLivePreview?(selectedCameraID)
-                    }
-                }
-                NanoButton("停止", systemImage: "stop.fill", variant: .secondary, fullWidth: false) {
-                    state.onStopLivePreview?()
-                }
-            } else {
-                NanoButton(
-                    "开始预览",
-                    systemImage: "play.fill",
-                    variant: .primary,
-                    isEnabled: !selectedCameraID.isEmpty,
-                    fullWidth: false
-                ) {
-                    guard !selectedCameraID.isEmpty else { return }
-                    state.onStartLivePreview?(selectedCameraID)
-                }
-            }
+            .padding(14).frame(width:304)
+            .background(LinenTheme.surface.opacity(0.84),in:RoundedRectangle(cornerRadius:16))
+            .overlay(RoundedRectangle(cornerRadius:16).strokeBorder(LinenTheme.hair))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-        .linenGlassCard(
-            cornerRadius: 14,
-            enableTilt: false,
-            isSnapshotPreview: state.isSnapshotPreview
-        )
+        .padding(16).foregroundColor(LinenTheme.ink).font(.system(size:12))
+        .buttonStyle(StudioKey()).controlSize(.small).tint(LinenTheme.clay)
+        .background(LiveKeys(studio:studio).frame(width:0,height:0))
+        .onChange(of:tab) { t in studio.wantsScopes = t == .color }
+        .onChange(of:comparing) { held in
+            if held { compareID = i; studio.compare(i,held:true) }
+            else if let id = compareID { studio.compare(id,held:false); compareID = nil }
+        }
+        .onDisappear {
+            if let id = compareID { studio.compare(id,held:false) }
+            studio.wantsScopes = false
+        }
     }
 
-    // MARK: - Main Monitor Viewport Card (Zero 3D Tilt so Video Stays Undistorted)
-
-    private var monitorViewportCard: some View {
-        let hasLiveLayer = (state.livePreviewLayer != nil)
-
-        return ZStack {
-            // Neutral viewing mat when idle; clean optical dark letterbox only when active video feed is attached
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(hasLiveLayer ? LinenTheme.hex(0x18181A) : LinenTheme.mat.opacity(0.65))
-
-            // Hardware zero-copy AVCaptureVideoPreviewLayer + Real-time Metal GPU CST overlay layer
-            LiveCameraLayerView(
-                previewLayer: state.livePreviewLayer,
-                cstOverlayLayer: state.liveCSTLayer
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .opacity(hasLiveLayer ? 1.0 : 0.0)
-
-            // Optional 3x3 Rule-of-Thirds + Center Crosshair DIT Framing Grid
-            if hasLiveLayer && showFramingGrid {
-                framingGridOverlay
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .allowsHitTesting(false)
+    private var topBar: some View {
+        HStack(spacing:8) {
+            Text("直播导播").font(.system(size:19,weight:.semibold))
+            Text("\(studio.active.count) / \(studio.slots.count)").monospacedDigit()
+                .foregroundColor(LinenTheme.ink2)
+            Spacer(minLength:4)
+            if studio.mix.anySolo {
+                Button { studio.mix.clearSolos() } label: {
+                    Label("Solo",systemImage:"headphones").font(.system(size:11,weight:.semibold))
+                        .foregroundColor(studio.monitoring ? LinenTheme.slateText : LinenTheme.ochreText)
+                }.buttonStyle(.plain).help("清除全部独听")
             }
+            if studio.mixing {
+                Text(studio.audioSummary).lineLimit(1).truncationMode(.tail)
+                    .font(.system(size:11,weight:.medium)).foregroundColor(LinenTheme.slateText)
+            }
+            if studio.zoom != nil && tab != .audio { Button("四宫格") { studio.zoom = nil } }
+            Button { studio.refresh() } label: { Image(systemName:"arrow.clockwise") }.help("刷新设备")
+            Button { studio.startAll() } label: { Label("启动机位",systemImage:"play.fill") }
+                .buttonStyle(StudioKey(active:!studio.isBusy)).disabled(studio.locked || studio.active.count == studio.slots.count)
+            Button { studio.stopAll() } label: { Image(systemName:"stop.fill") }
+                .disabled(!studio.isBusy || studio.locked).help("停止全部机位、输出和混音")
+            Button { studio.locked.toggle() } label: { Image(systemName:studio.locked ? "lock.fill" : "lock.open") }
+                .buttonStyle(StudioKey(active:studio.locked)).help("锁住采集、构图、调色和输出，保留切机和音量控制")
+        }
+    }
 
-            // Live Running Corner Telemetry Pill
-            if hasLiveLayer, case .running(let camID) = state.liveCameraStatus {
-                let liveName = state.liveCameraSources.first(where: { $0.id == camID })?.name ?? "实时输入"
-                let cstMounted = state.liveInputColorSpace != .rec709 && !state.liveBypassCST
-                VStack {
-                    HStack {
-                        LinenChip(
-                            text: "LIVE · \(liveName)",
-                            fg: LinenTheme.ink,
-                            bg: Color.white.opacity(0.90),
-                            dot: LinenTheme.sage
-                        )
-                        Spacer()
-                        LinenChip(
-                            text: cstMounted
-                                ? "Metal 实时 CST · \(state.liveInputColorSpace.shortBadge) → Rec.709"
-                                : (state.liveBypassCST ? "原灰片对比中 (\(state.liveInputColorSpace.shortBadge))" : "AVFoundation 原片直采"),
-                            fg: cstMounted ? LinenTheme.clay : LinenTheme.ink2,
-                            bg: Color.white.opacity(0.90),
-                            dot: cstMounted ? LinenTheme.clay : nil
-                        )
+    private var monitorRow:some View {
+        GeometryReader { geo in
+            let width = (geo.size.width-24)/4
+            let h = min(geo.size.height-32,width*9/16)
+            HStack(spacing:8) {
+                ForEach(slots,id:\.self) { slot in tile(slot,width,h) }
+            }.frame(maxHeight:.infinity)
+        }.frame(height:118)
+    }
+
+    private var stage: some View {
+        GeometryReader { proxy in
+            let room = proxy.size
+            let gap:CGFloat = 12
+            let single = studio.zoom != nil
+            let scale:CGFloat = single ? 1 : 2
+            let width = (room.width-(single ? 0 : gap))/scale
+            let height = (room.height-(single ? 0 : gap))/scale
+            let aspect = single ? picture(studio.zoom ?? 0).aspectRatio : 16.0/9.0
+            let w = max(2,min(width,(height-32)*aspect))
+            let h = w/aspect
+            Group {
+                if let id = studio.zoom {
+                    tile(id,w,h)
+                } else {
+                    VStack(spacing:gap) {
+                        HStack(spacing:gap) { tile(0,w,h); tile(1,w,h) }
+                        HStack(spacing:gap) { tile(2,w,h); tile(slots[3],w,h) }
                     }
+                }
+            }.frame(width:room.width,height:room.height)
+        }
+    }
+
+    private func picture(_ id:Int) -> LiveVideoGeometry { id == 4 ? studio.scene.geometry : studio.geometry[id] }
+    private func tile(_ id:Int,_ w:CGFloat,_ h:CGFloat) -> some View {
+        let pgm = id == 4
+        let online = pgm ? studio.programReady : studio.running(id)
+        let selected = !pgm && id == i
+        let tally = online && (pgm || studio.scene.tiles(studio.active).contains { $0.0 == id })
+        let rect = picture(id).pictureRect(in:CGSize(width:w,height:h),fill:false)
+        let caption = pgm ? "节目输出" : studio.name(id)
+        return VStack(spacing:0) {
+            HStack(spacing:7) {
+                Text(pgm ? "PGM" : "CAM \(id+1)").font(.system(size:10,weight:.bold,design:.monospaced))
+                    .foregroundColor(tally ? LinenTheme.clayDeep : LinenTheme.ink2)
+                Circle().fill(online ? LinenTheme.sage : LinenTheme.line).frame(width:6,height:6)
+                Text(caption).font(.system(size:12,weight:.semibold)).lineLimit(1)
+                Spacer(minLength:0)
+                if online && tab != .audio {
+                    Text(pgm
+                         ? (studio.telemetry.programFPS > 0
+                            ? "\(studio.scene.layout.rawValue) · 1080p \(String(format: "%.0f", studio.telemetry.programFPS))fps"
+                            : "\(studio.scene.layout.rawValue) · 1080p30")
+                         : "\(picture(id).pixelWidth)×\(picture(id).pixelHeight)  \(studio.fps[id]) fps")
+                        .font(.system(size:10,design:.monospaced)).foregroundColor(LinenTheme.ink2).lineLimit(1)
+                }
+                Image(systemName:tab == .audio ? "viewfinder" : (studio.zoom == nil ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left"))
+                    .foregroundColor(LinenTheme.ink3).font(.system(size:10))
+            }
+            .padding(.horizontal,10).frame(height:32)
+            .background(tally ? LinenTheme.claySoft : LinenTheme.surfaceLo)
+            ZStack {
+                LinenTheme.mat
+                if online {
+                    ZStack {
+                        if snapshot, let photo = DITAssets.image(named:"lut_sample_photo") {
+                            Image(nsImage:photo).resizable().scaledToFill()
+                                .frame(width:rect.width,height:rect.height).clipped()
+                        } else if let layer = pgm ? studio.program : studio.monitorLayers[id] {
+                            LiveCameraLayerView(videoLayer:layer)
+                        }
+                        if !pgm && studio.assist != .none, let overlay = studio.scopes[id]?.overlay {
+                            Image(decorative:overlay,scale:1).resizable().interpolation(.none)
+                        }
+                        if !pgm && studio.guides { framingGridOverlay }
+                    }.frame(width:rect.width,height:rect.height).clipped().allowsHitTesting(false)
+                } else {
+                    VStack(spacing:9) {
+                        Image(systemName:pgm ? "rectangle.inset.filled.and.person.filled" : ["camera","video","iphone","web.camera"][id])
+                            .font(.system(size:24,weight:.light))
+                        Text(pgm ? "等待节目画面" : placeholder(id))
+                            .font(.system(size:12,weight:.medium)).lineLimit(3).multilineTextAlignment(.center)
+                    }.padding(12).foregroundColor(LinenTheme.ink2)
+                }
+            }.frame(width:w,height:h)
+        }
+        .frame(width:w,height:h+32)
+        .clipShape(RoundedRectangle(cornerRadius:11))
+        .overlay(RoundedRectangle(cornerRadius:11).strokeBorder(selected ? LinenTheme.clay : LinenTheme.line,lineWidth:selected ? 2 : 1))
+        .contentShape(Rectangle())
+        .onTapGesture(count:2) {
+            if !pgm { studio.selected = id }
+            if tab == .audio { tab = .camera; studio.zoom = id } else { studio.zoom = studio.zoom == nil ? id : nil }
+        }
+        .onTapGesture {
+            if pgm { tab = .output } else { studio.selected = id; if tab == .audio && id < 3 { audioSelection = studio.mix.isRemoved(.builtIn(id)) ? .master : .builtIn(id) } }
+        }
+        .help("单击调整，双击放大监看")
+    }
+
+    private func placeholder(_ id:Int) -> String {
+        switch studio.status[id] {
+        case .starting: return "正在连接…"
+        case .requestingPermission: return "等待系统授权"
+        case .failed(let message): return message
+        default:
+            if !studio.ids[id].isEmpty { return "等待启动" }
+            return ["USB 串流","USB 摄像头","连续互通相机","选择信号源"][id]
+        }
+    }
+
+    private var switcher: some View {
+        HStack(spacing:6) {
+            Button(studio.mix.desk.follow ? "AFV" : "手动") { studio.mix.desk.follow.toggle() }
+                .buttonStyle(StudioKey(active:studio.mix.desk.follow)).disabled(studio.locked)
+                .help("1–3 音画联动，4–6 仅切画面。0 回到机身声")
+            Button("0") { studio.handle(.body) }.help("仅切回 Pocket 机身音频")
+                .buttonStyle(StudioKey(active:studio.mixing && !studio.mix.strips[3].mute))
+                .disabled(studio.mix.isRemoved(.builtIn(3)))
+            ForEach(studio.slots,id:\.self) { id in
+                Button(id == 3 ? "C4" : String(id+1)) { studio.take(id) }
+                    .buttonStyle(StudioKey(active:studio.running(id) && programIndex == id))
+                    .disabled(!studio.running(id))
+                    .help(id == 3 ? "用鼠标切换第四机位" : "按 \(id+1) 联动，按 \(id+4) 只切画面")
+            }
+            Divider().frame(height:16).padding(.horizontal,3)
+            ForEach(LiveLayout.allCases,id:\.self) { layout in
+                Button(layout.rawValue) { studio.scene.layout = layout }
+                    .buttonStyle(StudioKey(active:studio.scene.layout == layout)).disabled(studio.locked)
+            }
+            Spacer(minLength:0)
+            Button {
+                studio.toggleWindow(4)
+            } label: {
+                Label(studio.outputs.contains(4) ? "关节目窗" : "节目输出",systemImage:"rectangle.on.rectangle")
+            }.disabled(studio.locked || (!studio.programReady && !studio.outputs.contains(4)))
+             .buttonStyle(StudioKey(active:studio.outputs.contains(4)))
+        }.padding(10)
+        .background(LinenTheme.surface.opacity(0.9),in:RoundedRectangle(cornerRadius:12))
+        .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(LinenTheme.hair))
+    }
+
+    private func title(_ text:String, _ info:String = "") -> some View {
+        HStack {
+            Text(text).font(.system(size:14,weight:.semibold))
+            Spacer()
+            Text(info).font(.system(size:10,weight:.medium,design:.monospaced)).foregroundColor(LinenTheme.ink2)
+        }
+    }
+    private func hint(_ text:String) -> some View {
+        Text(text).font(.system(size:11)).foregroundColor(LinenTheme.ink2).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+    }
+    private func separator() -> some View {
+        Rectangle().fill(LinenTheme.hair).frame(height:1)
+    }
+
+    private func readinessRow(_ label: String, ok: Bool, detail: String) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(ok ? LinenTheme.sage : LinenTheme.ochre).frame(width: 6, height: 6)
+            Text(label).font(.system(size: 11))
+            Spacer(minLength: 4)
+            Text(detail).font(.system(size: 10, design: .monospaced))
+                .foregroundColor(ok ? LinenTheme.sageText : LinenTheme.ink2)
+        }
+    }
+
+    @ViewBuilder private var cameraPanel: some View {
+        title("视频输入","CAM 0\(i+1)")
+        VStack(alignment:.leading,spacing:10) {
+            Picker("视频源",selection:Binding(get:{studio.ids[i]},set:{ newValue in
+                if studio.assigned(i) { studio.stop(i) }
+                studio.ids[i] = newValue
+            })) {
+                Text("选择相机…").tag("")
+                ForEach(studio.sources) { src in
+                    Text(src.name).tag(src.id)
+                        .disabled(studio.slots.contains { $0 != i && studio.ids[$0] == src.id && studio.assigned($0) })
+                }
+                if !studio.ids[i].isEmpty && !studio.sources.contains(where:{$0.id == studio.ids[i]}) {
+                    Text("设备离线").tag(studio.ids[i])
+                }
+            }.labelsHidden().frame(maxWidth:.infinity)
+            Picker("采集",selection:Binding(get:{studio.orientation[i].mode},set:{studio.chooseMode($0,for:i)})) {
+                ForEach(LiveCaptureMode.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+            }
+            .disabled(studio.lockedFormat).help("支持 4K 采集自动 GPU 超采至 1080p 4:4:4 节目输出")
+            Picker("超采",selection:$studio.supersampleFilter) {
+                ForEach(LiveSupersampleFilter.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+            }
+            .disabled(studio.locked).help("4K 输入超采到 1080p 4:4:4 使用的 Metal 重采样核")
+            HStack {
+                Button(studio.assigned(i) ? "停止此机位" : "启动此机位") {
+                    if studio.assigned(i) { studio.stop(i) } else { studio.start(i) }
+                }.buttonStyle(StudioKey(active:!studio.assigned(i))).disabled(studio.ids[i].isEmpty)
+                Button(studio.zoom == i ? "返回四宫格" : "放大监看") { studio.zoom = studio.zoom == i ? nil : i }
+            }
+            if studio.running(i) {
+                let source = studio.received[i], view = studio.geometry[i]
+                VStack(alignment:.leading,spacing:5) {
+                    if let format = studio.hardware[i] {
+                        hint("相机格式  \(format.pixelWidth) × \(format.pixelHeight)")
+                    }
+                    Text(verbatim: "实收  \(source.pixelWidth) × \(source.pixelHeight)  ·  \(studio.fps[i]) fps")
+                        .monospacedDigit().foregroundColor(LinenTheme.sageText)
+                    if max(source.pixelWidth, source.pixelHeight) > 1920 {
+                        Text(verbatim: "超采输出  \(view.pixelWidth) × \(view.pixelHeight) 4:4:4 · \(studio.supersampleFilter.rawValue)")
+                            .font(.system(size:10.5, design:.monospaced)).foregroundColor(LinenTheme.clayDeep)
+                    } else if view != source {
+                        hint("处理后  \(view.pixelWidth) × \(view.pixelHeight)")
+                    }
+                    if let target = studio.orientation[i].mode.target, source != target {
+                        Text(verbatim: "未收到所选的 \(target.pixelWidth) × \(target.pixelHeight)，请检查相机模式或 USB 连接。")
+                            .font(.system(size:11)).foregroundColor(LinenTheme.ochreText).fixedSize(horizontal:false,vertical:true)
+                    }
+                }
+            } else if case .failed(let message) = studio.status[i] {
+                hint(message)
+                Button("摄像头权限设置") {
+                    if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            } else { hint(["Sony 开启 USB 串流模式","Pocket 4 连接 Mac 后选择摄像头模式","使用连续互通相机，可通过 USB 连接","可选择 Mac 内建摄像头"][i]) }
+        }.disabled(studio.locked)
+        separator()
+        title("构图与监看")
+        VStack(alignment:.leading,spacing:10) {
+            Picker("旋转",selection:$studio.orientation[i].rotation) {
+                ForEach(LiveVideoRotation.allCases,id:\.self) { Text($0.title).tag($0) }
+            }
+            Toggle("水平镜像",isOn:$studio.orientation[i].mirror)
+            Toggle("提取竖帧中内嵌的横画面",isOn:$studio.orientation[i].extractLandscape)
+            hint("横屏 16∶9 默认完整铺满。只有输入已带上下黑边时才开启提取。")
+        }.disabled(studio.locked)
+        Toggle("三分构图线",isOn:$studio.guides)
+        Picker("辅助",selection:$studio.assist) {
+            ForEach(LiveAssist.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+        }
+        separator()
+        Toggle("第四格改为独立相机",isOn:Binding(get:{studio.fourth},set:{ value in
+            if !value { studio.stop(3); if i == 3 { studio.selected = 0 } }
+            studio.zoom = nil
+            studio.fourth = value
+        })).disabled(studio.locked)
+        HStack {
+            Button("保存配置") { studio.preset(save:true) }
+            Button("载入配置") { studio.preset(save:false) }.disabled(studio.isBusy || studio.locked)
+        }
+    }
+
+    private func adjustment(_ label:String,_ value:Binding<Double>,_ range:ClosedRange<Double>,suffix:String = "") -> some View {
+        HStack(spacing:6) {
+            Text(label).frame(width:50,alignment:.leading)
+            Slider(value:value,in:range).accessibilityLabel(label)
+            Text(String(format:suffix.isEmpty ? "%.2f" : "%.0f",value.wrappedValue)+suffix)
+                .font(.system(size:10,design:.monospaced)).frame(width:48,alignment:.trailing)
+        }
+    }
+
+    @ViewBuilder private var colorPanel: some View {
+        title("输入色彩空间","CAM 0\(i+1)")
+        VStack(alignment:.leading,spacing:10) {
+            Picker("输入",selection:$studio.grades[i].transfer) {
+                ForEach(LiveTransfer.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+            }
+            if studio.grades[i].transfer == .profile {
+                Picker("曲线",selection:$studio.grades[i].input) {
+                    ForEach(ColorSpaceProfile.allCases) { p in
+                        Text(p == .rec709 ? "Rec.709 / S-Cinetone" : p.displayName).tag(p)
+                    }
+                }.labelsHidden()
+            }
+            hint("DaVinci Wide Gamut / Intermediate → Rec.709 γ 2.4。普通 USB 画面保持 Rec.709，仅在确认收到 Log 时切换。")
+            HStack {
+                Text(comparing ? "原片监看中" : "按住看原片").fontWeight(.medium).padding(.horizontal,10).frame(height:30)
+                    .background(LinenTheme.sunken,in:RoundedRectangle(cornerRadius:7))
+                    .gesture(DragGesture(minimumDistance:0).updating($comparing) { _,held,_ in held = true })
+                Button("重置") { studio.grades[i] = LiveGrade() }
+                Menu("匹配") {
+                    ForEach(studio.active.filter { $0 != i },id:\.self) { id in
+                        Button(studio.name(id)) { studio.match(i,to:id) }
+                    }
+                }.disabled(studio.active.count < 2)
+            }
+        }.disabled(studio.locked)
+        if let info = studio.scopes[i], let a = info.wave, let b = info.vector {
+            HStack(spacing:6) {
+                Image(decorative:a,scale:1).resizable().frame(height:76)
+                Image(decorative:b,scale:1).resizable().frame(width:76,height:76)
+            }.background(LinenTheme.sunken,in:RoundedRectangle(cornerRadius:6))
+            hint("亮度波形 0–100%                         矢量示波器")
+        }
+        separator()
+        GradeControls(grade:$studio.grades[i],pick:{studio.pickLUT(i)}).disabled(studio.locked)
+    }
+
+    @ViewBuilder private var outputPanel: some View {
+        let output = studio.scene.geometry
+        title("节目设置","\(output.pixelWidth) × \(output.pixelHeight) · 30p")
+        hint("节目锁定 1080p 30.000fps（4K 机位自动 GPU 4:4:4 超采，竖屏裁满直接从 4K 原画取景）。")
+        Picker("画幅",selection:$studio.scene.vertical) {
+            Text("横屏 16∶9").tag(false)
+            Text("竖屏 9∶16").tag(true)
+        }.disabled(studio.lockedFormat)
+        if studio.scene.layout == .inset {
+            if let first = insetOptions.first {
+                Picker("小窗",selection:Binding(get:{
+                    insetOptions.contains(studio.scene.inset) ? studio.scene.inset : first
+                },set:{ studio.scene.inset = $0 })) {
+                    ForEach(insetOptions,id:\.self) { n in Text(studio.name(n)).tag(n) }
+                }.disabled(studio.locked)
+            } else { hint("再接入一个机位即可显示小窗。") }
+        }
+        Toggle("切机时叠化 0.3 秒",isOn:$studio.scene.fade).disabled(studio.locked)
+        Toggle("竖屏节目居中裁满",isOn:$studio.scene.fillVertical).disabled(studio.locked)
+        Toggle("本机监看省电 15fps（输出始终 30fps）",isOn:$studio.monitorHalfRate)
+        if studio.programReady {
+            let t = studio.telemetry
+            VStack(alignment:.leading,spacing:4) {
+                HStack {
+                    Text(String(format: "节目 %.1f fps", t.programFPS))
                     Spacer()
-                }
-                .padding(14)
-                .allowsHitTesting(false)
-            }
-
-            // Non-running State Overlays (.idle, .requestingPermission, .starting, .failed)
-            if !hasLiveLayer {
-                placeholderOverlay
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .linenGlassCard(
-            cornerRadius: 16,
-            enableTilt: false,
-            isSnapshotPreview: state.isSnapshotPreview
-        )
-    }
-
-    @ViewBuilder
-    private var placeholderOverlay: some View {
-        switch state.liveCameraStatus {
-        case .idle:
-            if state.liveCameraSources.isEmpty {
-                VStack(spacing: 12) {
-                    ceramicIconCircle("video.slash", color: LinenTheme.ink2)
-                    Text("尚未检测到可用的相机或 USB 视频源")
-                        .font(DITFont.semibold(15))
-                        .foregroundColor(LinenTheme.ink)
-                    Text("若使用 Sony α6700 / FX3：请在机身菜单开启「USB 串流 (USB Streaming)」后再用 Type-C 连接 Mac；\n若使用 HDMI 采集卡，请确认采集卡已插入并输出信号。")
-                        .font(DITFont.regular(12))
-                        .foregroundColor(LinenTheme.ink2)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(3)
-                        .frame(maxWidth: 520)
-
-                    NanoButton("重新扫描相机", systemImage: "arrow.clockwise", variant: .secondary, fullWidth: false) {
-                        state.onRefreshLiveCameras?()
-                    }
-                    .padding(.top, 4)
-                }
-                .padding(28)
-            } else {
-                VStack(spacing: 12) {
-                    ceramicIconCircle("video.badge.checkmark", color: LinenTheme.clay)
-                    Text("已就绪：\(selectedCameraName)")
-                        .font(DITFont.semibold(15))
-                        .foregroundColor(LinenTheme.ink)
-                    Text("点击下方「开始预览」即可将相机实时画面接入监看窗口（切换其他页面或关闭窗口时自动释放相机）")
-                        .font(DITFont.regular(12))
-                        .foregroundColor(LinenTheme.ink2)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 480)
-
-                    NanoButton(
-                        "开始预览",
-                        systemImage: "play.fill",
-                        variant: .primary,
-                        isEnabled: !selectedCameraID.isEmpty,
-                        fullWidth: false
-                    ) {
-                        guard !selectedCameraID.isEmpty else { return }
-                        state.onStartLivePreview?(selectedCameraID)
-                    }
-                    .padding(.top, 4)
-                }
-                .padding(28)
-            }
-
-        case .requestingPermission:
-            VStack(spacing: 12) {
-                ceramicIconCircle("lock.shield", color: LinenTheme.ochre)
-                Text("正在请求 macOS 摄像头访问权限")
-                    .font(DITFont.semibold(15))
-                    .foregroundColor(LinenTheme.ink)
-                Text("请在系统弹出的权限提示中点击「好 / 允许」，授权后将立即开启实时画面。")
-                    .font(DITFont.regular(12))
-                    .foregroundColor(LinenTheme.ink2)
-                    .multilineTextAlignment(.center)
-
-                NanoButton("取消请求", systemImage: "stop.fill", variant: .secondary, fullWidth: false) {
-                    state.onStopLivePreview?()
-                }
-                .padding(.top, 4)
-            }
-            .padding(28)
-
-        case .starting(let camID):
-            let name = state.liveCameraSources.first(where: { $0.id == camID })?.name ?? "所选相机"
-            VStack(spacing: 12) {
-                ProgressView()
-                    .controlSize(.regular)
-                Text("正在连接 \(name)…")
-                    .font(DITFont.semibold(14.5))
-                    .foregroundColor(LinenTheme.ink)
-                Text("正在配置 AVFoundation 视频输入会话，请稍候")
-                    .font(DITFont.regular(12))
-                    .foregroundColor(LinenTheme.ink2)
-
-                NanoButton("停止连接", systemImage: "stop.fill", variant: .secondary, fullWidth: false) {
-                    state.onStopLivePreview?()
-                }
-                .padding(.top, 4)
-            }
-            .padding(28)
-
-        case .running:
-            EmptyView()
-
-        case .failed(let message):
-            let isPermError = message.contains("隐私与安全性") || message.contains("摄像头") || message.contains("限制")
-            VStack(spacing: 12) {
-                ceramicIconCircle("exclamationmark.triangle", color: LinenTheme.rose)
-                Text("相机预览未能启动")
-                    .font(DITFont.semibold(15))
-                    .foregroundColor(LinenTheme.ink)
-                Text(message)
-                    .font(DITFont.regular(12.5))
-                    .foregroundColor(LinenTheme.roseText)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 500)
-
-                HStack(spacing: 10) {
-                    if isPermError {
-                        NanoButton("打开系统摄像头权限设置", systemImage: "gear", variant: .secondary, fullWidth: false) {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
-                                NSWorkspace.shared.open(url)
-                            }
+                    Text(String(format: "抖动 p99 %.1f ms · GPU %.1f ms", t.jitterP99MS, t.gpuFrameMS))
+                }.font(.system(size:10,design:.monospaced)).foregroundColor(LinenTheme.sageText)
+                if t.droppedTicks > 0 || t.direct4KPortraitActive {
+                    HStack {
+                        if t.direct4KPortraitActive {
+                            Text("4K 竖屏直裁超采已激活").foregroundColor(LinenTheme.clayDeep)
                         }
-                    }
-                    NanoButton("刷新列表", systemImage: "arrow.clockwise", variant: .secondary, fullWidth: false) {
-                        state.onRefreshLiveCameras?()
-                    }
-                    if !selectedCameraID.isEmpty {
-                        NanoButton("重试预览", systemImage: "play.fill", variant: .primary, fullWidth: false) {
-                            state.onStartLivePreview?(selectedCameraID)
+                        Spacer()
+                        if t.droppedTicks > 0 {
+                            Text("跳过 \(t.droppedTicks) 帧").foregroundColor(LinenTheme.ochreText)
                         }
-                    }
+                    }.font(.system(size:10,design:.monospaced))
                 }
-                .padding(.top, 4)
             }
-            .padding(28)
+            .padding(8)
+            .background(LinenTheme.surfaceLo, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LinenTheme.hair))
         }
-    }
-
-    private func ceramicIconCircle(_ systemName: String, color: Color) -> some View {
-        ZStack {
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: [Color.white, LinenTheme.hex(0xF3F3EF)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .frame(width: 56, height: 56)
-                .overlay(Circle().strokeBorder(LinenTheme.line, lineWidth: 1))
-                .shadow(color: LinenTheme.shadow.opacity(0.07), radius: 5, y: 2.5)
-            Image(systemName: systemName)
-                .font(.system(size: 22, weight: .medium))
-                .foregroundColor(color)
+        separator()
+        title("纯净窗口","\(studio.outputs.count) 已开")
+        ForEach([4]+Array(studio.slots)+[5],id:\.self) { id in
+            Toggle("DIT · "+LiveStudio.labels[id],isOn:Binding(get:{studio.outputs.contains(id)},set:{ _ in studio.toggleWindow(id) }))
+                .disabled(studio.locked || (!studio.outputs.contains(id) && !(id >= 4 ? studio.programReady : studio.running(id))))
         }
+        Button("打开所有机位和节目窗口") { studio.allWindows() }.disabled(studio.locked || !studio.programReady)
+        hint("纯净窗口按 1:1 物理像素（1920×1080 / 1080×1920）开窗。抖音直播伴侣选窗口采集并选麦克风「DIT 的声音采集」。")
+        separator()
+        title("抖音开播就绪检查", studio.programReady && studio.hasDouyinWindowOpen && studio.hasVirtualAudioRoute ? "已就绪" : "待完成")
+        VStack(alignment:.leading,spacing:5) {
+            readinessRow("节目 1080p30 就绪", ok: studio.programReady, detail: studio.programReady ? "\(output.pixelWidth)×\(output.pixelHeight)" : "先启动机位")
+            readinessRow("纯净输出窗口 (1:1)", ok: studio.hasDouyinWindowOpen, detail: studio.outputs.contains(5) ? "竖屏窗已开" : (studio.outputs.contains(4) ? "横屏窗已开" : "未打开"))
+            readinessRow("DIT 的声音采集", ok: studio.hasVirtualAudioRoute && studio.mixing, detail: studio.hasDITAudioDestination ? (studio.mixing ? "已直推" : "已就绪·未开混音") : (studio.hasVirtualAudioRoute ? (studio.mixing ? "已走备选桥接" : "未点启动混音") : "需安装或选择"))
+            readinessRow("防休眠 / 防 App Nap", ok: studio.sleepProtected, detail: studio.sleepProtected ? "已保护" : "开播自动启用")
+        }
+        .padding(9)
+        .background(LinenTheme.surfaceLo, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(LinenTheme.hair))
+        HStack(spacing: 6) {
+            Button("一键打开抖音竖屏输出") { studio.prepareDouyinPortrait() }
+                .disabled(studio.locked || !studio.programReady)
+            if !studio.isDITAudioDriverLoaded {
+                Button(studio.driverBusy ? "安装中…" : "装声音采集") { studio.installDITAudioDriver() }
+                    .disabled(studio.driverBusy || studio.locked || studio.mixing)
+            }
+        }
+        separator()
+        title("录制节目",studio.mixing ? "画面 + 声音" : "仅画面")
+        HStack {
+            Button(studio.recording ? "结束录制" : "开始录制") {
+                if studio.recording { studio.stopRecord() } else { studio.startRecord() }
+            }.disabled(studio.finishing || (!studio.programReady && !studio.recording) || studio.locked)
+                .buttonStyle(StudioKey(active:studio.recording))
+            if let file = studio.movie { Button("显示文件") { NSWorkspace.shared.activateFileViewerSelecting([file]) } }
+        }
+        hint("\(output.pixelWidth) × \(output.pixelHeight) · H.264 MOV · 影片 / DIT-Live")
     }
 
     private var framingGridOverlay: some View {
@@ -478,53 +533,25 @@ struct LivePreviewView: View {
                 p.move(to: CGPoint(x: w / 2.0, y: h / 2.0 - 12))
                 p.addLine(to: CGPoint(x: w / 2.0, y: h / 2.0 + 12))
             }
-            .stroke(Color.white.opacity(0.38), lineWidth: 1)
+            .stroke(LinenTheme.paperRim.opacity(0.65), lineWidth: 1)
         }
     }
 
-    private var statusBadgeInfo: (label: String, fg: Color, bg: Color, dot: Color) {
-        switch state.liveCameraStatus {
-        case .idle:
-            return (
-                state.liveCameraSources.isEmpty ? "待连接相机" : "待机 · \(state.liveCameraSources.count) 路信号",
-                LinenTheme.ink2,
-                LinenTheme.sunken,
-                state.liveCameraSources.isEmpty ? LinenTheme.ink3 : LinenTheme.sage
-            )
-        case .requestingPermission:
-            return ("等待权限授权", LinenTheme.ochreText, LinenTheme.ochreSoft, LinenTheme.ochre)
-        case .starting:
-            return ("正在接入…", LinenTheme.clay, LinenTheme.claySoft, LinenTheme.clay)
-        case .running:
-            return ("实时监看中", LinenTheme.sageText, LinenTheme.sageSoft, LinenTheme.sage)
-        case .failed:
-            return ("连接异常", LinenTheme.roseText, LinenTheme.roseSoft, LinenTheme.rose)
-        }
-    }
+}
 
-    private func syncSelectedCamera(with sources: [LiveCameraSource]) {
-        if case .running(let runningID) = state.liveCameraStatus,
-           sources.contains(where: { $0.id == runningID }) {
-            selectedCameraID = runningID
-            return
-        }
-        if !selectedCameraID.isEmpty, sources.contains(where: { $0.id == selectedCameraID }) {
-            return
-        }
-        // Prefer an external USB camera (e.g. Sony α6700) over built-in FaceTime camera by default
-        if let external = sources.first(where: { !$0.name.localizedCaseInsensitiveContains("FaceTime") }) {
-            selectedCameraID = external.id
-        } else {
-            selectedCameraID = sources.first?.id ?? ""
+private extension LiveVideoRotation {
+    var title: String {
+        switch self {
+        case .automatic: return "自动"
+        case .clockwise: return "右转 90°"
+        case .counterclockwise: return "左转 90°"
+        case .upsideDown: return "旋转 180°"
         }
     }
 }
 
-// MARK: - Zero-Copy AVFoundation Preview Layer Host
-
-struct LiveCameraLayerView: NSViewRepresentable {
-    let previewLayer: AVCaptureVideoPreviewLayer?
-    let cstOverlayLayer: CALayer?
+private struct LiveCameraLayerView: NSViewRepresentable {
+    let videoLayer: CALayer
 
     func makeNSView(context: Context) -> LiveCameraLayerHost {
         let view = LiveCameraLayerHost(frame: .zero)
@@ -533,49 +560,49 @@ struct LiveCameraLayerView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: LiveCameraLayerHost, context: Context) {
-        view.attach(previewLayer: previewLayer, cstLayer: cstOverlayLayer)
+        view.attach(videoLayer)
     }
 
     static func dismantleNSView(_ view: LiveCameraLayerHost, coordinator: ()) {
-        view.attach(previewLayer: nil, cstLayer: nil)
+        view.attach(nil)
     }
 }
 
-final class LiveCameraLayerHost: NSView {
-    private var previewLayer: AVCaptureVideoPreviewLayer?
-    private var cstLayer: CALayer?
+private final class LiveCameraLayerHost: NSView {
+    private var videoLayer: CALayer?
 
-    func attach(previewLayer newPreview: AVCaptureVideoPreviewLayer?, cstLayer newCST: CALayer?) {
-        if previewLayer !== newPreview {
-            if previewLayer?.superlayer === layer {
-                previewLayer?.removeFromSuperlayer()
-            }
-            previewLayer = newPreview
-            if let newPreview {
-                layer?.addSublayer(newPreview)
-            }
+    func attach(_ incoming: CALayer?) {
+        if incoming !== videoLayer {
+            if videoLayer?.superlayer === layer { videoLayer?.removeFromSuperlayer() }
+            videoLayer = incoming
         }
-        if cstLayer !== newCST {
-            if cstLayer?.superlayer === layer {
-                cstLayer?.removeFromSuperlayer()
-            }
-            cstLayer = newCST
-            if let newCST {
-                layer?.addSublayer(newCST)
-            }
-        } else if let cstLayer, cstLayer.superlayer === layer {
-            // Ensure CST overlay stays layered above raw previewLayer
-            layer?.addSublayer(cstLayer)
+        syncLayer()
+    }
+
+    private func syncLayer() {
+        if !wantsLayer { wantsLayer = true }
+        guard let incoming = videoLayer, let root = layer else { return }
+        if incoming.superlayer !== root {
+            incoming.removeFromSuperlayer()
+            incoming.contentsGravity = .resizeAspect
+            root.addSublayer(incoming)
         }
-        needsLayout = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        incoming.isHidden = false
+        incoming.frame = bounds
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        incoming.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncLayer()
     }
 
     override func layout() {
         super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        previewLayer?.frame = bounds
-        cstLayer?.frame = bounds
-        CATransaction.commit()
+        syncLayer()
     }
 }

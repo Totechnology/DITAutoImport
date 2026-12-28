@@ -49,7 +49,7 @@ struct SettingsView: View {
                         .font(DITFont.semibold(15.5))
                         .foregroundColor(LinenTheme.ink)
                     LinenChip(
-                        text: "v2.1.0 · 暖瓷白",
+                        text: "v\(AppState.version) · 暖瓷白",
                         fg: LinenTheme.clay,
                         bg: LinenTheme.claySoft
                     )

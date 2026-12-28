@@ -38,7 +38,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
     private var usbWatcher: USBWatcher!
     private var mainWindow: NSWindow?
     private var appState: AppState!
-    @MainActor private let liveCameraPreview = LiveCameraPreview()
 
     private let scanQueue = DispatchQueue(label: "io.github.ditautoimport.scan", qos: .userInitiated, attributes: .concurrent)
     private let jobQueue = DispatchQueue(label: "io.github.ditautoimport.jobs", qos: .userInitiated)
@@ -74,6 +73,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         FontManager.registerBundledFonts()
         LUTLibrary.shared.prewarmBuiltInCubesAsync()
         NSApp.setActivationPolicy(.regular)
+        let appMenu = NSMenu()
+        let root = NSMenuItem()
+        appMenu.addItem(root)
+        root.submenu = NSMenu()
+        root.submenu?.addItem(withTitle:"退出 DITAutoImport",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        NSApp.mainMenu = appMenu
         Notifier.requestPermissionIfPossible()
 
         Task { @MainActor in
@@ -89,10 +94,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === mainWindow {
+            if appState?.studio.locked == true { NSSound.beep(); return false }
             appState?.onStopLivePreview?()
         }
         sender.orderOut(nil)
         return false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let studio = appState?.studio, studio.recording || studio.finishing else { return .terminateNow }
+        studio.onFinished = { sender.reply(toApplicationShouldTerminate:true) }
+        if studio.recording { studio.stopRecord() }
+        return .terminateLater
     }
 
     @MainActor
@@ -325,40 +338,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
             self?.cancelVideoDyeBatch()
         }
 
-        // Tab 4 callbacks (Local Live Camera Preview + Real-Time Log -> Rec.709 CST)
-        liveCameraPreview.onSourcesChanged = { [weak state] sources in
+        state.onRefreshLiveCameras = { [weak state] in state?.studio.refresh() }
+        state.onStopLivePreview = { [weak state] in state?.studio.stopAll() }
+        state.studio.onSummary = { [weak state] sources, status, geometry, output in
             state?.liveCameraSources = sources
-        }
-        liveCameraPreview.onCSTLayerChanged = { [weak state] cstLayer in
-            state?.liveCSTLayer = cstLayer
-        }
-        liveCameraPreview.onPreviewChanged = { [weak state] status, layer in
-            state?.livePreviewLayer = layer
             state?.liveCameraStatus = status
-        }
-        state.onRefreshLiveCameras = { [weak self] in
-            self?.liveCameraPreview.refreshSources()
-        }
-        state.onStartLivePreview = { [weak self] cameraID in
-            guard let self = self else { return }
-            self.liveCameraPreview.setInputColorSpace(self.appState.liveInputColorSpace)
-            self.liveCameraPreview.setCSTBypassed(self.appState.liveBypassCST)
-            self.liveCameraPreview.start(cameraID: cameraID)
-        }
-        state.onStopLivePreview = { [weak self] in
-            self?.liveCameraPreview.stop()
-        }
-        state.onSetLiveColorSpace = { [weak self] profile in
-            guard let self = self else { return }
-            self.appState.liveInputColorSpace = profile
-            self.appState.liveBypassCST = false
-            self.liveCameraPreview.setCSTBypassed(false)
-            self.liveCameraPreview.setInputColorSpace(profile)
-        }
-        state.onSetLiveBypassCST = { [weak self] bypassed in
-            guard let self = self else { return }
-            self.appState.liveBypassCST = bypassed
-            self.liveCameraPreview.setCSTBypassed(bypassed)
+            state?.liveVideoGeometry = geometry
+            state?.isLiveOutputWindowOpen = output
         }
 
         self.appState = state

@@ -373,17 +373,32 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
                 ok = false
             }
 
-            // 10. v2.1 Tab 4 Live Camera Preview (Sony α6700 USB Streaming + S-Log3.Cine -> Rec.709 Live CST)
+            // Offline layout fixtures never open a microphone or camera.
             let s10 = AppState()
             s10.isSnapshotPreview = true
             s10.isLivePreviewSelected = true
-            s10.liveInputColorSpace = .sonySLog3Cine
-            s10.liveCameraSources = [
-                LiveCameraSource(id: "usb-sony-a6700", name: "Sony ILCE-6700 (USB Streaming)"),
-                LiveCameraSource(id: "builtin-facetime", name: "FaceTime HD Camera")
-            ]
-            s10.liveCameraStatus = .idle
-            if !renderSnapshot(s10, to: "\(target)/v20_tab4_live_preview.png") { ok = false }
+            let desk = s10.studio
+            let devices = ["Sony ILCE-6700", "DJI Pocket 4", "iPhone 17 Pro Max"]
+            desk.sources = devices.map { LiveCameraSource(id:$0,name:$0) }
+            s10.liveCameraSources = desk.sources
+            desk.ids = devices + [""]
+            desk.selected = 1
+            if !renderSnapshot(s10,to:"\(target)/studio_idle.png") { ok = false }
+            for index in 0..<3 {
+                desk.status[index] = .running(cameraID:devices[index])
+                desk.fps[index] = 30
+            }
+            desk.scene.primary = 1
+            desk.programReady = true
+            desk.notice = "三机位布局预览 · 示例画面"
+            s10.liveCameraStatus = desk.status[1]
+            if !renderSnapshot(s10,to:"\(target)/studio_three.png") { ok = false }
+            desk.zoom = 1
+            if !renderSnapshot(s10,to:"\(target)/studio_landscape.png") { ok = false }
+            desk.geometry[1] = LiveVideoGeometry(pixelWidth:1080,pixelHeight:1920)
+            desk.received[1] = desk.geometry[1]
+            s10.liveVideoGeometry = desk.geometry[1]
+            if !renderSnapshot(s10,to:"\(target)/studio_portrait.png") { ok = false }
 
             // 11. v2.1 Bottom-Left Settings & Archive Center
             let s11 = AppState()
@@ -469,6 +484,7 @@ func runHeadlessIfRequested() -> Never? {
 
 MainActor.assumeIsolated {
     _ = runVerifyGUIAssetsIfRequested()
+    _ = runVerifyLiveStudioIfRequested()
 }
 _ = runHeadlessIfRequested()
 

@@ -116,6 +116,9 @@ struct PhotoLUTQueueItem: Identifiable {
 
 @MainActor
 final class AppState: ObservableObject {
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.5.0"
+    static let versionLabel = version.split(separator: ".").prefix(2).joined(separator: ".")
+
     var isSnapshotPreview: Bool = false
     @Published var activeTab: AppTab = .ditImport {
         didSet {
@@ -227,14 +230,15 @@ final class AppState: ObservableObject {
     @Published var videoDyeStatusText: String = "添加 MP4 / MOV / MXF 视频后即可套用 LUT 渲染导出"
     @Published var previewVideoURL: URL?
 
-    // Tab 4: Live Camera Preview + Real-Time Log -> Rec.709 CST
+    // Tab 4 · Live studio
+    lazy var studio = LiveStudio()
     @Published var isLivePreviewSelected = false {
         didSet {
             guard oldValue != isLivePreviewSelected else { return }
             if isLivePreviewSelected {
                 if isSettingsSelected { isSettingsSelected = false }
                 onRefreshLiveCameras?()
-            } else {
+            } else if !studio.locked && !studio.recording && studio.outputs.isEmpty {
                 onStopLivePreview?()
             }
         }
@@ -250,16 +254,13 @@ final class AppState: ObservableObject {
     }
     @Published var liveCameraSources: [LiveCameraSource] = []
     @Published var liveCameraStatus: LiveCameraPreviewStatus = .idle
-    @Published var livePreviewLayer: AVCaptureVideoPreviewLayer?
-    @Published var liveCSTLayer: CALayer?
-    @Published var liveInputColorSpace: ColorSpaceProfile = .rec709
-    @Published var liveBypassCST: Bool = false
+    /// Current signal geometry; drives the 16:9 fill / 9:16 portrait layout switch.
+    @Published var liveVideoGeometry: LiveVideoGeometry = .landscape16x9
+    /// Whether the clean output window (OBS / 抖音直播助手 capture source) is open.
+    @Published var isLiveOutputWindowOpen: Bool = false
 
     var onRefreshLiveCameras: (() -> Void)?
-    var onStartLivePreview: ((LiveCameraSource.ID) -> Void)?
     var onStopLivePreview: (() -> Void)?
-    var onSetLiveColorSpace: ((ColorSpaceProfile) -> Void)?
-    var onSetLiveBypassCST: ((Bool) -> Void)?
 
     // Callbacks (Tab 1)
     var onStartImport: (([ScanResult], String, URL, [URL], HashAlgorithm, VideoImportExportMode, TranscodeCodecPreset, ColorSpaceProfile?) -> Void)?

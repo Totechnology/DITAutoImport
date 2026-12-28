@@ -75,23 +75,37 @@ func checkLiveCameraPreview() async {
     preview.setInputColorSpace(.rec709)
     check(!preview.isCSTActive, "LiveCameraPreview returns to zero-overhead Rec.709 passthrough")
 
+    let wide = LiveVideoGeometry.landscape16x9
+    let tall = LiveVideoGeometry(pixelWidth: 1080, pixelHeight: 1920)
+    let fourThree = LiveVideoGeometry(pixelWidth: 1440, pixelHeight: 1080)
+    check(wide.isLandscape16x9 && !tall.isLandscape16x9 && !fourThree.isLandscape16x9,
+          "Only widescreen 16:9 inputs default to fill")
+    let mat = CGSize(width: 1790, height: 934)  // Reference window
+    let fill = wide.pictureRect(in: mat, fill: true)
+    let fit = wide.pictureRect(in: mat, fill: false)
+    check(fill.width == mat.width && fill.height > mat.height && fill.midY == mat.height / 2,
+          "16:9 fills the monitor with symmetric vertical crop")
+    check(fit.height == mat.height && fit.width < mat.width && fit.midX == mat.width / 2,
+          "Fit keeps the whole frame centered")
+    let narrow = wide.pictureRect(in: CGSize(width: 800, height: 600), fill: true)
+    check(narrow.minX < 0 && narrow.maxX > 800 && narrow.height == 600,
+          "Narrow monitors crop the left and right equally")
+    check(tall.pictureRect(in: CGSize(width: 360, height: 640), fill: false) == CGRect(x: 0, y: 0, width: 360, height: 640),
+          "9:16 portrait uses the full height of its exact viewport")
+    check(fourThree.pictureRect(in: CGSize(width: 960, height: 540), fill: false).width == 720 &&
+          wide.pictureRect(in: .zero, fill: true) == .zero, "4:3 and collapsed viewports are safe")
+
     var pbOpt: CVPixelBuffer?
-    let cvStatus = CVPixelBufferCreate(
-        kCFAllocatorDefault,
-        32,
-        32,
-        kCVPixelFormatType_32BGRA,
-        [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary,
-        &pbOpt
-    )
+    // An ordinary CPU-backed buffer also works on headless runners without IOSurface.
+    let cvStatus = CVPixelBufferCreate(kCFAllocatorDefault, 64, 36, kCVPixelFormatType_32BGRA, nil, &pbOpt)
     if cvStatus == kCVReturnSuccess, let pb = pbOpt {
         CVPixelBufferLockBaseAddress(pb, [])
         if let base = CVPixelBufferGetBaseAddress(pb) {
             let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
             // Fill with Sony S-Log3 lifted black pedestal (~24/255 = 0.094, which looks milky grey in raw Log)
-            for y in 0..<32 {
+            for y in 0..<CVPixelBufferGetHeight(pb) {
                 let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt8.self)
-                for x in 0..<32 {
+                for x in 0..<CVPixelBufferGetWidth(pb) {
                     row[x * 4 + 0] = 24 // B
                     row[x * 4 + 1] = 24 // G
                     row[x * 4 + 2] = 24 // R
@@ -101,6 +115,24 @@ func checkLiveCameraPreview() async {
         }
         CVPixelBufferUnlockBaseAddress(pb, [])
 
+        for rotation in LiveVideoRotation.allCases {
+            let frame = LiveCameraPreview.renderMonitorFrame(
+                pixelBuffer: pb, profile: .rec709, bypass: false, rotation: rotation,
+                mirrored: false, outputEnabled: true
+            )
+            let vertical = rotation == .clockwise || rotation == .counterclockwise
+            check(frame?.geometry.isPortrait == vertical && frame?.monitor.width == (vertical ? 36 : 64)
+                  && frame?.monitor.height == (vertical ? 64 : 36) && frame?.clean === frame?.monitor,
+                  "Shared clean frame and correct orientation at \(rotation.rawValue)°")
+        }
+        if let comparison = LiveCameraPreview.renderMonitorFrame(
+            pixelBuffer: pb, profile: .sonySLog3Cine, bypass: true, rotation: .clockwise,
+            mirrored: false, outputEnabled: true
+        ), let monitorData = comparison.monitor.dataProvider?.data, let cleanData = comparison.clean?.dataProvider?.data {
+            check(CFDataGetBytePtr(monitorData)![0] >= 20 && CFDataGetBytePtr(cleanData)![0] <= 6
+                  && comparison.clean?.width == 36 && comparison.geometry.isPortrait,
+                  "Holding Log comparison keeps the portrait clean feed graded")
+        } else { check(false, "Rendered Log comparison and clean feed") }
         let passthruCG = LiveCameraPreview.renderCSTFrame(pixelBuffer: pb, input: .rec709, output: .rec709)
         let restoredCG = LiveCameraPreview.renderCSTFrame(pixelBuffer: pb, input: .sonySLog3Cine, output: .rec709)
         if let pCG = passthruCG, let rCG = restoredCG,
@@ -111,7 +143,7 @@ func checkLiveCameraPreview() async {
             let restoredLuma = Int(rPtr[0])
             check(
                 rawLuma >= 20 && restoredLuma <= 6,
-                "LiveCameraPreview Metal CST restores S-Log3 lifted black pedestal (\(rawLuma)/255 -> \(restoredLuma)/255 true Rec.709 black)"
+                "LiveCameraPreview CST restores S-Log3 lifted black pedestal (\(rawLuma)/255 -> \(restoredLuma)/255 true Rec.709 black)"
             )
         } else {
             check(false, "LiveCameraPreview.renderCSTFrame rendered valid CGImages")
@@ -123,7 +155,9 @@ func checkLiveCameraPreview() async {
 
 func finishWithLiveCameraChecks(onlyLiveCamera: Bool = false) -> Never {
     Task { @MainActor in
+        checkStudio()
         await checkLiveCameraPreview()
+        await checkStudioMedia()
         if failCount == 0 {
             print(onlyLiveCamera ? "LIVE CAMERA PASS" : "ALL PASS")
         } else {
@@ -132,6 +166,20 @@ func finishWithLiveCameraChecks(onlyLiveCamera: Bool = false) -> Never {
         exit(failCount == 0 ? 0 : 1)
     }
     dispatchMain()
+}
+
+if CommandLine.arguments.contains("--live-mixer-only") {
+    Task { @MainActor in
+        checkMixer()
+        await checkMusicAndTaps()
+        exit(failCount == 0 ? 0 : 1)
+    }
+    dispatchMain()
+}
+
+if CommandLine.arguments.contains("--studio-logic-only") {
+    checkStudio()
+    exit(failCount == 0 ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--live-camera-only") {
@@ -504,7 +552,34 @@ do {
     }
     check(allRoundTripsOK, "All \(ColorSpaceProfile.allCases.count) CST color profiles (Sony/DJI/Canon/Fuji/Lumix/RED/ARRI/DWG/Apple/ACEScct) invert accurately")
 
-    check(ColorSpaceProfile.recommendedInput(for: .dji, modelToken: "Pocket4") == .djiDLogM, "Pocket4 recommends DJI D-Log M")
+    // DJI D-Log must follow the whitepaper offset (0.584555), and D-Log M the Pocket 3 empirical fit
+    let dlogMid = ColorPipeline.linearToDLog(0.18)
+    check(abs(dlogMid - 0.39873) < 0.001, "DJI D-Log whitepaper curve puts 18% grey at code 0.3987 (got \(String(format: "%.4f", dlogMid)))")
+    let dlogMMid = ColorPipeline.linearToDLogM(0.18)
+    check(abs(dlogMMid - 0.4000) < 0.002, "DJI D-Log M (Pocket 3 fit) puts 18% grey at code 0.4000 (got \(String(format: "%.4f", dlogMMid)))")
+
+    // Rendering transform (ACES RGC + AgX): black stays black, mid grey lands in the video range, highlights roll off
+    func cubeSample(_ cube: ColorCubeData, _ code: Double) -> Double {
+        let dim = cube.dimension
+        let idx = min(dim - 1, max(0, Int((code * Double(dim - 1)).rounded())))
+        let offset = (idx * dim * dim + idx * dim + idx) * 4
+        let value: Float = cube.data.withUnsafeBytes { raw in
+            raw.bindMemory(to: Float.self)[offset]
+        }
+        return Double(value)
+    }
+    let slog3Cube = ColorPipeline.cstCubeData(from: .sonySLog3Cine, to: .rec709, applyToneMapping: true)
+    let blackOut = cubeSample(slog3Cube, ColorPipeline.linearToSLog3(0.0))
+    let grayOut = cubeSample(slog3Cube, ColorPipeline.linearToSLog3(0.18))
+    let whiteOut = cubeSample(slog3Cube, 1.0)
+    check(blackOut < 0.01, "AgX rendering keeps S-Log3 black at Rec.709 0 (got \(String(format: "%.4f", blackOut)))")
+    check(grayOut > 0.38 && grayOut < 0.52, "AgX rendering puts S-Log3 18% grey at video mid grey (got \(String(format: "%.4f", grayOut)))")
+    check(whiteOut > 0.95 && whiteOut <= 1.0, "AgX rendering rolls S-Log3 clip white into Rec.709 peak (got \(String(format: "%.4f", whiteOut)))")
+
+    let portrait = LiveVideoGeometry(pixelWidth: 1080, pixelHeight: 1920)
+    check(portrait.isPortrait && !LiveVideoGeometry.landscape16x9.isPortrait && abs(LiveVideoGeometry.landscape16x9.aspectRatio - 16.0 / 9.0) < 1e-6, "LiveVideoGeometry reports portrait / 16:9 correctly")
+
+    check(ColorSpaceProfile.recommendedInput(for: .dji, modelToken: "Pocket4") == .djiDLog, "Pocket4 recommends DJI D-Log")
     check(ColorSpaceProfile.recommendedInput(for: .sony, modelToken: "FX3") == .sonySLog3Cine, "FX3 recommends Sony S-Log3.Cine")
 
     let tcSrc = tmpBase.appendingPathComponent("sample_tc.mp4")
@@ -755,7 +830,7 @@ do {
     try fm.copyItem(at: tcSrc, to: p4ClipURL)
 
     let p4Scan = Scanner.scan(root: p4CardDir, volumeUUIDOverride: "VOL-P4-MULTI", usbHintModel: "Osmo Pocket 4", aliasStore: .shared)
-    check(p4Scan.detectedVideoColorSpace == .djiDLogM, "Pocket 4 card auto-detected as DJI D-Log M independently")
+    check(p4Scan.detectedVideoColorSpace == .djiDLog, "Pocket 4 card auto-detected as DJI D-Log independently")
 
     let multiDestDir = tmpBase.appendingPathComponent("MultiCardArchiveDest", isDirectory: true)
     try fm.createDirectory(at: multiDestDir, withIntermediateDirectories: true)
