@@ -246,9 +246,9 @@ private struct StudioPanel: View {
 
     private var switcher: some View {
         HStack(spacing:6) {
-            Button(studio.mix.desk.follow ? "AFV" : "手动") { studio.mix.desk.follow.toggle() }
+            Button(studio.mix.desk.follow ? "AFV" : "手动") { studio.setFollow(!studio.mix.desk.follow) }
                 .buttonStyle(StudioKey(active:studio.mix.desk.follow)).disabled(studio.locked)
-                .help("1–3 音画联动，4–6 仅切画面。0 回到机身声")
+                .help("AFV 开启后，1 用 TX3/4，2 和 3 用 TX1/2。关闭后声音独立。")
             Button("0") { studio.handle(.body) }.help("仅切回 Pocket 机身音频")
                 .buttonStyle(StudioKey(active:studio.mixing && !studio.mix.strips[3].mute))
                 .disabled(studio.mix.isRemoved(.builtIn(3)))
@@ -260,8 +260,9 @@ private struct StudioPanel: View {
             }
             Divider().frame(height:16).padding(.horizontal,3)
             ForEach(LiveLayout.allCases,id:\.self) { layout in
-                Button(layout.rawValue) { studio.scene.layout = layout }
+                Button(layout.rawValue) { studio.setLayout(layout) }
                     .buttonStyle(StudioKey(active:studio.scene.layout == layout)).disabled(studio.locked)
+                    .help(layout == .inset ? "Z / X / C / B / N / M 一键画中画，组合见「输出」" : layout.rawValue)
             }
             Spacer(minLength:0)
             Button {
@@ -303,8 +304,7 @@ private struct StudioPanel: View {
         title("视频输入","CAM 0\(i+1)")
         VStack(alignment:.leading,spacing:10) {
             Picker("视频源",selection:Binding(get:{studio.ids[i]},set:{ newValue in
-                if studio.assigned(i) { studio.stop(i) }
-                studio.ids[i] = newValue
+                studio.chooseCamera(newValue, for: i)
             })) {
                 Text("选择相机…").tag("")
                 ForEach(studio.sources) { src in
@@ -328,6 +328,9 @@ private struct StudioPanel: View {
                     if studio.assigned(i) { studio.stop(i) } else { studio.start(i) }
                 }.buttonStyle(StudioKey(active:!studio.assigned(i))).disabled(studio.ids[i].isEmpty)
                 Button(studio.zoom == i ? "返回四宫格" : "放大监看") { studio.zoom = studio.zoom == i ? nil : i }
+            }
+            if !studio.running(i) && (studio.assigned(i) || studio.hasDouyinWindowOpen) {
+                hint(studio.assigned(i) ? "设备离线时保留机位，重新接入后自动恢复。" : "输出中可直接选择新相机加入此机位。")
             }
             if studio.running(i) {
                 let source = studio.received[i], view = studio.geometry[i]
@@ -429,6 +432,40 @@ private struct StudioPanel: View {
         GradeControls(grade:$studio.grades[i],pick:{studio.pickLUT(i)}).disabled(studio.locked)
     }
 
+    private var pictureInPictureShots: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            title("画中画", studio.mix.desk.follow ? "AFV · 0.5 秒" : "手动混音")
+            HStack(spacing: 4) {
+                Text("键").frame(width: 24)
+                Text("主画面").frame(maxWidth: .infinity)
+                Text("小窗").frame(maxWidth: .infinity)
+                Text(studio.mix.desk.follow ? "麦克风" : "声音").frame(width: 57)
+            }.font(.system(size: 10)).foregroundColor(LinenTheme.ink2)
+            ForEach(LivePiP.shots) { shot in
+                let current = studio.scene.layout == .inset && studio.scene.primary == shot.primary && studio.scene.inset == shot.inset
+                let ready = studio.running(shot.primary) && studio.running(shot.inset)
+                Button {
+                    studio.handle(.pictureInPicture(primary: shot.primary, inset: shot.inset))
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(shot.id).font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(current ? LinenTheme.paperRim : LinenTheme.clayDeep)
+                            .frame(width: 24, height: 22)
+                            .background(current ? LinenTheme.clay : LinenTheme.claySoft, in: RoundedRectangle(cornerRadius: 5))
+                        Text(studio.name(shot.primary)).frame(maxWidth: .infinity)
+                        Text(studio.name(shot.inset)).frame(maxWidth: .infinity)
+                        Text(studio.mix.desk.follow ? LiveMix.labels[shot.primary == 2 ? shot.inset : shot.primary] : "保持")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced)).frame(width: 57)
+                    }.font(.system(size: 11)).lineLimit(1).minimumScaleFactor(0.78)
+                        .padding(.vertical, 2).background(current ? LinenTheme.claySoft : LinenTheme.surfaceLo, in: RoundedRectangle(cornerRadius: 5))
+                        .contentShape(Rectangle()).opacity(ready ? 1 : 0.48)
+                }.buttonStyle(.plain).disabled(!ready)
+                    .help("主画面 \(studio.name(shot.primary)) · 小窗 \(studio.name(shot.inset))")
+            }
+            hint(studio.mix.desk.follow ? "1 用 TX3/4，2 和 3 用 TX1/2。画面直切，声音交叉叠化 0.5 秒。" : "切画面保留当前混音。用 J、K、L 自由搭配麦克风。")
+        }
+    }
+
     @ViewBuilder private var outputPanel: some View {
         let output = studio.scene.geometry
         title("节目设置","\(output.pixelWidth) × \(output.pixelHeight) · 30p")
@@ -441,15 +478,15 @@ private struct StudioPanel: View {
             if let first = insetOptions.first {
                 Picker("小窗",selection:Binding(get:{
                     insetOptions.contains(studio.scene.inset) ? studio.scene.inset : first
-                },set:{ studio.scene.inset = $0 })) {
+                },set:{ studio.setLayout(.inset, inset: $0) })) {
                     ForEach(insetOptions,id:\.self) { n in Text(studio.name(n)).tag(n) }
                 }.disabled(studio.locked)
             } else { hint("再接入一个机位即可显示小窗。") }
         }
-        Toggle("切机时叠化 0.3 秒",isOn:$studio.scene.fade).disabled(studio.locked)
+        pictureInPictureShots
         Toggle("竖屏节目居中裁满",isOn:$studio.scene.fillVertical).disabled(studio.locked)
         Toggle("本机监看省电 15fps（输出始终 30fps）",isOn:$studio.monitorHalfRate)
-        if studio.programReady {
+        if studio.programReady && studio.telemetry.programFPS > 0 {
             let t = studio.telemetry
             VStack(alignment:.leading,spacing:4) {
                 HStack {

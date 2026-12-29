@@ -227,36 +227,83 @@ func runVerifyLiveStudioIfRequested() -> Never? {
     // 3. Switcher Cuts: Key '2' (AFV -> CAM 2 GREEN), Key '6' (Video-only -> CAM 3 BLUE)
     // AFV deliberately preserves the current audio when there is no usable
     // input. Supply virtual descriptors for routing only, never open hardware.
-    studio.audioDevices = (0..<2).map {
-        LiveAudioDevice(id: "mock-\($0)", name: "Test mic \($0)", inputs: 2, outputs: 0, isVirtual: false)
-    }
-    for i in 0..<2 { studio.mix.strips[i].uid = studio.audioDevices[i].id }
+    let sonyMic = LiveAudioDevice(id: "mock-0", name: "ILCE-6700", inputs: 2, outputs: 0, isVirtual: false)
+    let pocketMic = LiveAudioDevice(id: "mock-1", name: "OsmoPocket4", inputs: 2, outputs: 0, isVirtual: false)
+    let phoneMic = LiveAudioDevice(id: "mock-2", name: "iPhone", inputs: 2, outputs: 0, isVirtual: false)
+    studio.applyAudioDevices([sonyMic, pocketMic, phoneMic])
+    assertLive(studio.mix.strips.map(\.uid) == ["mock-0", "mock-1", "", "mock-1"],
+               "Phone stays video-only, Sony and Pocket pairs are matched by device name")
     studio.mix.select(0)
     studio.handle(LiveKey("2")!)
     pumpFrames(seconds: 0.18)
     let pgmGreen = sampleViewRGB(pgmWin.contentHostView)
     assertLive(pgmGreen.y > 0.65 && pgmGreen.x < 0.25 && studio.mix.strips[1].mute == false && studio.mix.strips[0].mute == true,
-               "Key '2' switches Program to CAM 2 GREEN and follows audio to Mic 2 (RGB=\(pgmGreen))")
+               "Key '2' switches Program to CAM 2 GREEN and follows audio to TX1/2 (RGB=\(pgmGreen))")
 
     studio.handle(LiveKey("6")!)
     pumpFrames(seconds: 0.18)
     let pgmBlue = sampleViewRGB(pgmWin.contentHostView)
     assertLive(pgmBlue.z > 0.65 && pgmBlue.x < 0.25 && studio.mix.strips[1].mute == false,
-               "Key '6' switches Program to CAM 3 BLUE (CPU NV12) while keeping Mic 2 audio unchanged (RGB=\(pgmBlue))")
+               "Key '6' switches Program to CAM 3 BLUE (CPU NV12) while keeping TX1/2 audio unchanged (RGB=\(pgmBlue))")
 
-    studio.audioDevices = []
-    for i in 0..<2 { studio.mix.strips[i].uid = "" }
-
-    // 4. 0.3s Dissolve Transition (BLUE -> RED): mid-fade must blend RED + BLUE without black flash or aliasing
-    studio.scene.fade = true
-    studio.take(0, follow: false)
+    // 4. Direct cuts, single-camera AFV, and every PiP pair in both directions.
+    studio.mix.customTracks = [LiveCustomTrack(name: "Guest")]
+    studio.handle(LiveKey("1")!)
     pumpFrames(seconds: 0.12)
-    let midFadeRGB = sampleViewRGB(pgmWin.contentHostView)
-    pumpFrames(seconds: 0.30)
-    let postFadeRGB = sampleViewRGB(pgmWin.contentHostView)
-    assertLive(midFadeRGB.x > 0.15 && midFadeRGB.z > 0.15 && postFadeRGB.x > 0.65 && postFadeRGB.z < 0.25,
-               "0.3s dissolve smoothly blends BLUE->RED (mid=\(midFadeRGB), end=\(postFadeRGB))")
-    studio.scene.fade = false
+    let cut = sampleViewRGB(pgmWin.contentHostView)
+    assertLive(cut.x > 0.65 && cut.z < 0.15 && studio.mix.onAir == [0] && studio.mix.customTracks[0].mute,
+               "Key 1 cuts directly to Sony with only TX3/4 on air (RGB=\(cut))")
+    studio.handle(LiveKey("3")!)
+    assertLive(studio.scene.primary == 2 && studio.mix.onAir == [1], "Phone single uses TX1/2, never the phone mic")
+    let shots = [("z",0,1,0), ("X",1,0,1), ("c",0,2,0), ("b",1,2,1), ("n",2,0,0), ("M",2,1,1)]
+    for (key, main, small, mic) in shots {
+        studio.handle(LiveKey(key)!)
+        pumpFrames(seconds: 0.14)
+        let mainRGB = sampleViewRGB(pgmWin.contentHostView, normX: 0.25, normY: 0.5)
+        let corner = [0.18,0.82].map { sampleViewRGB(pgmWin.contentHostView, normX: 0.82, normY: $0) }
+        assertLive(studio.scene.layout == .inset && studio.scene.primary == main && studio.scene.inset == small
+                   && studio.mix.onAir == [mic] && mainRGB[main] > 0.65 && corner.contains { $0[small] > 0.6 },
+                   "PiP \(key) shows cameras \(main+1)/\(small+1) and sends pair \(mic+1)")
+    }
+    studio.handle(LiveKey("3")!)
+    assertLive(studio.scene.layout == .single && studio.mix.onAir == [1], "Number key exits PiP to phone single")
+    studio.setFollow(false)
+    studio.muteTrack(0)
+    studio.mix.customTracks[0].mute = false
+    let manual = studio.mix
+    for key in ["1", "2", "3", "z", "x", "c", "b", "n", "m"] { studio.handle(LiveKey(key)!) }
+    assertLive(manual == studio.mix && studio.mix.onAir == [0, 1], "AFV off keeps the manual mix on every single and PiP shortcut")
+    studio.setFollow(true)
+    assertLive(studio.mix.onAir == [1] && studio.mix.customTracks[0].mute, "Enabling AFV immediately follows the current PiP shot")
+    let outputSet = studio.outputs
+    studio.handle(LiveKey("n")!)
+    studio.locked = true
+    studio.updateSyntheticSources(Array(mockSources.dropFirst()))
+    studio.applyAudioDevices([pocketMic])
+    pumpFrames(seconds: 0.20)
+    let backup = studio.scene
+    studio.handle(LiveKey("z")!)
+    assertLive(studio.outputs == outputSet && !studio.running(0) && backup.primary == 2 && backup.inset == 1 &&
+               studio.scene == backup && studio.mix.onAir == [1], "Sony loss backs up phone PiP to Pocket. Offline pair can't replace PGM")
+    let returned = LiveCameraSource(id: "sim-sony-new", name: mockSources[0].name)
+    let rejoined = [returned] + mockSources.dropFirst()
+    let newMic = LiveAudioDevice(id: "new-mic", name: sonyMic.name, inputs: 2, outputs: 0, isVirtual: false)
+    studio.updateSyntheticSources(Array(rejoined))
+    studio.applyAudioDevices([newMic, pocketMic])
+    pumpFrames(seconds: 0.25)
+    assertLive(studio.running(0) && studio.ids[0] == returned.id && studio.mix.strips[0].uid == newMic.id
+               && studio.scene == backup && studio.outputs == outputSet && sampleViewRGB(cam0Win.contentHostView).x > 0.65,
+               "Locked reconnect accepts unique new video/audio UIDs without reclaiming Program")
+    let otherSony = LiveAudioDevice(id: "another-sony", name: sonyMic.name, inputs: 2, outputs: 0, isVirtual: false)
+    studio.applyAudioDevices([newMic, otherSony, pocketMic])
+    studio.applyAudioDevices([otherSony, pocketMic])
+    assertLive(studio.mix.strips[0].uid == newMic.id && !studio.canSend(0), "A second identical mic never takes over the lost UID")
+    studio.applyAudioDevices([newMic, pocketMic])
+    studio.locked = false
+    studio.handle(LiveKey("1")!)
+    assertLive(studio.scene.primary == 0 && studio.mix.onAir == [0], "Key 1 returns to recovered Sony and TX3/4")
+    studio.audioDevices = []
+    studio.mix = LiveMix()
 
     // 5. Picture-in-Picture (.inset) & 3-Way Mosaic (.mosaic)
     studio.scene.layout = .inset
@@ -375,6 +422,7 @@ func runVerifyLiveStudioIfRequested() -> Never? {
     }
 
     let added = studio.addCustomAudioTrack()
+    assertLive(studio.mix.customTracks.first?.mute == true, "Adding an input under AFV cannot double an active mic")
     let bus = studio.addAuxTrack()
     assertLive(studio.bankTracks.count == 7 && studio.removeTrack(added) && studio.removeTrack(bus)
                && studio.bankTracks.count == 5, "Add and delete custom input and Aux tracks")
@@ -412,7 +460,18 @@ func runVerifyLiveStudioIfRequested() -> Never? {
 
     let recDir = tmpDir.appendingPathComponent("rec")
     studio.startRecord(to: recDir)
-    pumpFrames(seconds: 0.90)
+    pumpFrames(seconds: 0.30)
+    studio.updateSyntheticSources(Array(mockSources.dropFirst()))
+    pumpFrames(seconds: 0.25)
+    assertLive(studio.recording && studio.mixing && studio.outputs == outputSet && studio.scene.primary == 1
+               && sampleViewRGB(pgmWin.contentHostView).y > 0.65 && sampleViewRGB(portWin.contentHostView).y > 0.65,
+               "Sony disconnect during recording keeps both Program windows and audio running on Pocket")
+    studio.updateSyntheticSources(Array(rejoined))
+    pumpFrames(seconds: 0.25)
+    studio.take(0, follow: false)
+    pumpFrames(seconds: 0.2)
+    assertLive(studio.running(0) && studio.recording && studio.outputs == outputSet && sampleViewRGB(pgmWin.contentHostView).x > 0.65,
+               "Sony can go back on air without restarting the recording")
     studio.stopRecord()
     for _ in 0..<100 where studio.finishing {
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))

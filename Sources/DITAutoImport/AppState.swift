@@ -116,7 +116,7 @@ struct PhotoLUTQueueItem: Identifiable {
 
 @MainActor
 final class AppState: ObservableObject {
-    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.5.0"
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.6.0"
     static let versionLabel = version.split(separator: ".").prefix(2).joined(separator: ".")
 
     var isSnapshotPreview: Bool = false

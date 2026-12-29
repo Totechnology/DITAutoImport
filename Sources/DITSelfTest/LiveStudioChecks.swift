@@ -61,6 +61,8 @@ func checkStudio() {
     let legacy4K = try? JSONDecoder().decode(LiveScene.self,from:Data(#"{"primary":0,"inset":1,"layout":"单机位","vertical":false,"ultraHD":true,"fade":false,"fillVertical":false}"#.utf8))
     check(old?.is4K == false && legacy4K?.is4K == false && legacy4K?.geometry == .landscape16x9,
           "v3.0-v3.3 scenes decode cleanly and normalize program to 1080p")
+    let legacyFade = try? JSONDecoder().decode(LiveScene.self, from: Data(#"{"primary":0,"inset":1,"layout":"单机位","vertical":false,"fade":true,"fillVertical":false}"#.utf8))
+    check(legacyFade == LiveScene(), "Old presets with video dissolve enabled load as hard cuts")
     check(LiveGrade().cube() == nil, "SDR passthrough skips the display transform")
     check(ColorSpaceProfile.recommendedInput(for:.dji,modelToken:"Osmo Pocket 4") == .djiDLog
         && ColorSpaceProfile.recommendedInput(for:.dji,modelToken:"Pocket 3") == .djiDLogM, "Pocket generation-specific Log fallback")
@@ -362,6 +364,48 @@ private func checkMetalSupersamplingAndProgram() async {
                 geometry: .landscape16x9, rawGeometry: .landscape4K,
                 captureTime: ProcessInfo.processInfo.systemUptime, frameIndex: 1
             )
+            // Read the first frame after each cut without allowing any transition time.
+            let second = LiveGPUFrame(
+                monitorTexture: edgeOut, cleanTexture: edgeOut, rawPixelBuffer: nil, lutTexture: nil,
+                orientation: LiveOrientation(), filter: .catmullRom,
+                geometry: .landscape16x9, rawGeometry: .landscape4K,
+                captureTime: gpuFrame.captureTime, frameIndex: 1
+            )
+            let sources = [0: gpuFrame, 1: second]
+            var cut = LiveScene()
+            func nextProgram() -> MTLTexture? {
+                engine.renderSingleTick(frames: sources, scene: cut, waitForGPU: true).program
+            }
+            let first = nextProgram()
+            cut.primary = 1
+            check(first === lutOut && nextProgram() === edgeOut, "Single-camera cut uses the new clean frame immediately")
+            if let probe = pipeline.makeRenderTexture(width: 320, height: 180, pixelFormat: .rgba8Unorm, shared: true) {
+                func matchesProgram(_ x: Int, _ y: Int, _ expected: Float) -> Bool {
+                    var pixel = [UInt8](repeating: 0, count: 4)
+                    probe.getBytes(&pixel, bytesPerRow: 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+                    return abs(Float(pixel[0]) / 255 - expected) < 0.01
+                }
+                func captureCut() -> Bool {
+                    guard let output = nextProgram(), let cmd = pipeline.commandQueue.makeCommandBuffer() else { return false }
+                    pipeline.encodeThumbnail(commandBuffer: cmd, source: output, thumbnail: probe)
+                    commitSync(cmd)
+                    return cmd.status == .completed
+                }
+                // Left halves of the two fixtures have distinct, constant values.
+                let dark = readPixelRGBA16F(edgeOut, x: 120, y: 540).x
+                cut.layout = .inset
+                cut.inset = 0
+                check(captureCut() && matchesProgram(40, 90, dark) && matchesProgram(240, 145, gpuRGB.x),
+                      "PiP first frame has a clean main and inset")
+                cut.primary = 0
+                cut.inset = 1
+                check(captureCut() && matchesProgram(40, 90, gpuRGB.x) && matchesProgram(240, 145, dark),
+                      "PiP swaps both sources on the same frame without blending")
+                cut.layout = .mosaic
+                check(captureCut() && matchesProgram(40, 90, gpuRGB.x) && matchesProgram(200, 90, dark) && matchesProgram(240, 145, 0),
+                      "Mosaic immediately replaces the previous PiP layout")
+            } else { check(false, "Allocate program hard-cut readback") }
+
             var portScene = LiveScene()
             portScene.vertical = true
             portScene.fillVertical = true

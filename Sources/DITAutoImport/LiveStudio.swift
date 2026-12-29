@@ -15,6 +15,8 @@ private struct LivePreset: Codable {
     // Optional v3.4 fields preserve full backward decoding with v3.0-v3.3 presets.
     var supersampleFilter: LiveSupersampleFilter?
     var monitorHalfRate: Bool?
+    var cameraNames: [String]?
+    var audioInputNames: [String: String]?
 }
 
 /// Thread-safe per-camera frame counter & timestamp updated off the main thread in Metal fast-path mode.
@@ -112,7 +114,6 @@ final class LiveStudio: ObservableObject {
             if oldValue.geometry != scene.geometry {
                 windows[5].update(geometry: portraitGeometry)
                 windows[4].update(geometry: scene.geometry)
-                previous = nil
             }
             if oldValue != scene { revision += 1; syncProgramEngine(); summary() }
         }
@@ -126,7 +127,14 @@ final class LiveStudio: ObservableObject {
         didSet {
             if oldValue != mix {
                 audio.plugins.sync(with: mix)
-                if mixing { audio.update(mix, devices: audioDevices) }
+                if mixing {
+                    audio.update(mix, devices: audioDevices)
+                    if oldValue.strips.map(\.uid) != mix.strips.map(\.uid)
+                        || oldValue.customTracks.map(\.uid) != mix.customTracks.map(\.uid)
+                        || oldValue.inputUIDs != mix.inputUIDs {
+                        refreshAudioPatch()
+                    }
+                }
             }
         }
     }
@@ -169,18 +177,23 @@ final class LiveStudio: ObservableObject {
     private var counts = [Int](repeating: 0, count: 4)
     private var lastFrame = [Double](repeating: 0, count: 4)
     private var lastHeartbeat = 0.0, lastScope = 0.0
-    private var current: CGImage?
-    private var previous: CGImage?
-    private var lastCut = 0.0
     private var timer: Timer?
     private var rendering = false
     private var revision = 0
     private var wanted = Set<Int>()
+    private var awaitingCameras = Set<Int>()
+    private var unboundCameras = Set<Int>()
+    private var cameraNames = [String: String]()
+    private var checkedCameras = 0.0
+    private var syntheticCapture = false
     private var reconfiguring = Set<Int>()
     private var retry = [Int: Double]()
     private var audioGeneration = 0
     private var audioWanted = false
-    private var lastDevices: [LiveAudioDevice] = []
+    private var audioNames: [String: String] = [:]
+    private var pendingFollowTrack: Int?
+    private var micRequestPending = false
+    private var audioQuery = 0
     private var checkedDevices = 0.0
     private var scopeBusy = false
     private var gradeCache = [Int: (String, ColorCubeData)]()
@@ -290,10 +303,8 @@ final class LiveStudio: ObservableObject {
         }
         syncProgramEngine()
         cameras[0].onSourcesChanged = { [weak self] devices in
-            guard let self else { return }
-            self.sources = devices
-            self.matchInputs()
-            self.summary()
+            guard let self, !self.syntheticCapture else { return }
+            self.updateSources(devices)
         }
         audio.onMeters = { [weak self] values in
             DispatchQueue.main.async {
@@ -312,11 +323,18 @@ final class LiveStudio: ObservableObject {
         audio.onState = { [weak self] enabled, message, inputs in
             DispatchQueue.main.async {
                 guard let self else { return }
+                let starting = self.audioPending
                 self.activeInputs = inputs
                 self.mixing = enabled
                 if !enabled { self.audioWanted = false; self.music.pause(); self.updateMusic() }
-                if enabled { self.audio.update(self.mix, devices: self.audioDevices) }
                 self.audioPending = false
+                if enabled && self.audioWanted {
+                    if starting {
+                        self.audio.update(self.mix, devices: self.audioDevices)
+                        self.refreshAudioPatch()
+                    }
+                    self.resolvePendingAudio(starting: starting)
+                }
                 self.audioNotice = message
                 if !enabled { self.meters.values = LiveMeters() }
             }
@@ -353,7 +371,6 @@ final class LiveStudio: ObservableObject {
                 guard let self else { return }
                 self.driverBusy = false
                 self.audioDevices = updatedDevices
-                self.lastDevices = updatedDevices
                 switch result {
                 case .success(let msg):
                     if let ditDev = updatedDevices.first(where: { $0.id == LiveAudioDriverManager.ditAudioCaptureUID && $0.outputs >= 2 }) {
@@ -383,7 +400,6 @@ final class LiveStudio: ObservableObject {
                 guard let self else { return }
                 self.driverBusy = false
                 self.audioDevices = updatedDevices
-                self.lastDevices = updatedDevices
                 if self.mix.destination == LiveAudioDriverManager.ditAudioCaptureUID {
                     self.mix.destination = ""
                 }
@@ -416,13 +432,13 @@ final class LiveStudio: ObservableObject {
         return false
     }
     func assigned(_ i: Int) -> Bool { wanted.contains(i) }
-    func name(_ i: Int) -> String { sources.first { $0.id == ids[i] }?.name ?? Self.labels[i] }
+    func name(_ i: Int) -> String { sources.first { $0.id == ids[i] }?.name ?? cameraNames[ids[i]] ?? Self.labels[i] }
     private func summary() {
         let index = active.first ?? wanted.sorted().first ?? selected
         onSummary?(sources, status[index], active.count > 1 ? scene.geometry : geometry[index], !outputs.isEmpty)
     }
     func refresh() {
-        cameras[0].refreshSources()
+        if !syntheticCapture { cameras[0].refreshSources() }
         refreshAudio()
         if installedPlugins.isEmpty { refreshPlugins() }
     }
@@ -439,45 +455,120 @@ final class LiveStudio: ObservableObject {
     }
 
     private func refreshAudio() {
+        guard !syntheticCapture else { return }
         checkedDevices = now
+        audioQuery &+= 1
+        let query = audioQuery
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let devices = LiveAudioDevice.devices()
             DispatchQueue.main.async {
-                guard let self, self.audioDevices != devices else { return }
-                self.audioDevices = devices
-                let monitor = self.mix.desk.monitor
-                if !monitor.isEmpty && !devices.contains(where: { $0.id == monitor && $0.outputs >= 2 }) {
-                    self.mix.desk.monitor = ""
-                    self.notice = "监听设备已断开，耳返关闭"
-                }
-                if self.audioWanted && !self.audioPending {
-                    let relevant = self.mix.inputUIDs.union([self.mix.destination])
-                    if self.lastDevices.filter({ relevant.contains($0.id) }) != devices.filter({ relevant.contains($0.id) }) {
-                        self.audioPending = true
-                        self.audio.start(self.mix, devices: devices)
-                    }
-                } else if !self.audioPending && !self.locked { self.matchInputs() }
-                self.lastDevices = devices
+                guard let self, !self.syntheticCapture, query == self.audioQuery else { return }
+                self.applyAudioDevices(devices)
             }
         }
     }
 
+    private func boundAudioNames() -> [String: String] {
+        let uids = mix.inputUIDs
+        var names = audioNames.filter { uids.contains($0.key) }
+        for d in audioDevices where uids.contains(d.id) {
+            let ambiguous = audioDevices.contains { $0.id != d.id && $0.inputs > 0 && $0.name == d.name }
+            names[d.id] = ambiguous ? nil : d.name
+        }
+        return names
+    }
+
+    func applyAudioDevices(_ devices: [LiveAudioDevice]) {
+        if audioDevices != devices {
+            audioNames = boundAudioNames()
+            audioDevices = devices
+            let monitor = mix.desk.monitor
+            if !monitor.isEmpty && !devices.contains(where: { $0.id == monitor && $0.outputs >= 2 }) {
+                mix.desk.monitor = ""
+                notice = "监听设备已断开，耳返关闭"
+            }
+            matchAudioInputs()
+        }
+        // Also detect a dead HAL queue after a rapid unplug/replug with the same UID.
+        refreshAudioPatch()
+    }
+
+    private func refreshAudioPatch() {
+        guard mixing, audioWanted, !audioPending else { return }
+        if mix.inputUIDs.isEmpty || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            audio.reconnect(devices: audioDevices)
+            return
+        }
+        // A music-only session might acquire its first microphone mid-show.
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
+            audioNotice = "请在系统设置中允许麦克风访问，现有混音继续"
+            return
+        }
+        guard !micRequestPending else { return }
+        micRequestPending = true
+        Task {
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            micRequestPending = false
+            guard audioWanted && mixing else { return }
+            if granted { audio.reconnect(devices: audioDevices) }
+            else { audioNotice = "未授权麦克风，现有混音继续" }
+        }
+    }
+
+    private func resolvePendingAudio(starting: Bool) {
+        guard mix.desk.follow else { return }
+        if let track = pendingFollowTrack, track == followTrack, canSend(track) {
+            pendingFollowTrack = nil
+            followAudio(track)
+        } else if starting, !mix.onAir.isEmpty, !mix.onAir.contains(where: { inputCount($0) > 0 }),
+                  let track = followTrack, !mix.isRemoved(.builtIn(track)) {
+            if canSend(track) { followAudio(track) }
+            else if !available(track) { pendingFollowTrack = track }
+        }
+        if let pending = pendingFollowTrack, pending == followTrack, !canSend(pending),
+           !mix.onAir.contains(where: canSend), let backup = [0, 1].first(where: canSend) {
+            followAudio(backup)
+        }
+    }
+
     private func matchInputs() {
-        guard !locked else { return }
-        let keywords = [["6700", "ilce", "sony"], ["pocket", "osmo", "dji"], ["iphone"], ["facetime", "macbook"]]
-        for i in 0..<4 {
-            if ids[i].isEmpty, let d = sources.first(where: { d in
-                !ids.contains(d.id) && keywords[i].contains { d.name.localizedCaseInsensitiveContains($0) }
-            }) { ids[i] = d.id }
-            guard !mixing && !audioPending && i < 3 && !mix.isRemoved(.builtIn(i)) && !manualSources.contains(i) && mix.strips[i].uid.isEmpty else { continue }
-            if let d = audioDevices.first(where: { d in
-                !d.isVirtual && d.inputs > 0 && !mix.inputUIDs.contains(d.id)
+        matchCameras()
+        matchAudioInputs()
+    }
+
+    // The iPhone is video-only. The third strip is available for an explicit manual input.
+    private func matchAudioInputs() {
+        let keywords = [["6700", "ilce", "sony"], ["pocket", "osmo", "dji"]]
+        var next = mix
+        // Preserve manual bindings and presets across a USB port change only
+        // when the returning device is unambiguous. Never guess a new mic.
+        for (uid, name) in audioNames where !name.isEmpty && next.inputUIDs.contains(uid)
+            && !audioDevices.contains(where: { $0.id == uid }) {
+            let matches = audioDevices.filter { $0.name == name && (1...32).contains($0.inputs) }
+            guard matches.count == 1, let d = matches.first, !next.inputUIDs.contains(d.id),
+                  d.id != next.destination, !d.isVirtual,
+                  next.inputUIDs.filter({ audioNames[$0] == name }).count == 1 else { continue }
+            for n in next.strips.indices where next.strips[n].uid == uid { next.strips[n].uid = d.id }
+            for n in next.customTracks.indices where next.customTracks[n].uid == uid { next.customTracks[n].uid = d.id }
+        }
+        for i in keywords.indices where !next.isRemoved(.builtIn(i)) && !manualSources.contains(i) {
+            let uid = next.strips[i].uid
+            guard uid.isEmpty && !locked else { continue }
+            let matches = audioDevices.filter { d in
+                !d.isVirtual && (1...32).contains(d.inputs) && !next.inputUIDs.contains(d.id)
                     && keywords[i].contains { d.name.localizedCaseInsensitiveContains($0) }
-            }) { mix.strips[i].uid = d.id }
+            }
+            guard matches.count == 1, let d = matches.first else { continue }
+            if i == 1 && !manualSources.contains(3) && !next.isRemoved(.builtIn(3))
+                && (next.strips[3].uid.isEmpty || next.samePocket) {
+                next.strips[3].uid = d.id
+            }
+            next.strips[i].uid = d.id
         }
-        if !mixing && !audioPending && !mix.isRemoved(.builtIn(3)) && !manualSources.contains(3) && mix.strips[3].uid.isEmpty {
-            mix.strips[3].uid = mix.strips[1].uid
+        if !next.isRemoved(.builtIn(3)) && !manualSources.contains(3) && next.strips[3].uid.isEmpty {
+            next.strips[3].uid = next.strips[1].uid
         }
+        if next != mix { mix = next }
         if !manualDestination && !mixing && !audioPending && mix.destination.isEmpty {
             if let ditDev = audioDevices.first(where: { $0.id == LiveAudioDriverManager.ditAudioCaptureUID && $0.outputs >= 2 }) {
                 mix.destination = ditDev.id
@@ -487,7 +578,85 @@ final class LiveStudio: ObservableObject {
         }
     }
 
+    private func updateSources(_ devices: [LiveCameraSource]) {
+        checkedCameras = now
+        let previousIDs = Set(sources.map(\.id))
+        let connected = Set(devices.map(\.id))
+        let oldAssignments = ids
+        for device in sources where ids.contains(device.id) && !connected.contains(device.id) {
+            // A same-name camera that was already online is not a returning USB device.
+            let ambiguous = sources.contains { $0.id != device.id && $0.name == device.name }
+            cameraNames[device.id] = ambiguous ? nil : device.name
+        }
+        if sources != devices { sources = devices }
+        for i in wanted where previousIDs.contains(ids[i]) && !connected.contains(ids[i]) {
+            cameras[i].deviceDisconnected(ids[i])
+        }
+        matchInputs()
+        // A returning camera can resume immediately, even with controls locked.
+        // Other session errors use the slower retry timer to avoid a start loop.
+        for i in wanted where retry[i] != nil && connected.contains(ids[i]) {
+            if oldAssignments[i] != ids[i] || !previousIDs.contains(ids[i]) { beginCapture(i) }
+        }
+        if !locked {
+            for i in slots where awaitingCameras.contains(i) && connected.contains(ids[i]) {
+                start(i)
+            }
+        }
+        summary()
+    }
+
+    private func matchCameras() {
+        // The USB location can be part of a UVC UID. Only rebind a missing UID
+        // when the previous name has one claimant and one unclaimed device.
+        for i in ids.indices where !ids[i].isEmpty && (!locked || wanted.contains(i)) {
+            if let current = sources.first(where: { $0.id == ids[i] }) {
+                cameraNames[ids[i]] = current.name
+                continue
+            }
+            guard !running(i), let name = cameraNames[ids[i]], !name.isEmpty,
+                  ids.filter({ cameraNames[$0] == name }).count == 1 else { continue }
+            let candidates = sources.filter { $0.name == name }
+            guard candidates.count == 1, let replacement = candidates.first, !ids.contains(replacement.id) else { continue }
+            ids[i] = replacement.id
+            cameraNames[replacement.id] = name
+        }
+        guard !locked else { return }
+        let keywords = [["6700", "ilce", "sony"], ["pocket", "osmo", "dji"], ["iphone"], ["facetime", "macbook"]]
+        for i in ids.indices where ids[i].isEmpty && !unboundCameras.contains(i) {
+            let matches = sources.filter { d in
+                !ids.contains(d.id) && keywords[i].contains { d.name.localizedCaseInsensitiveContains($0) }
+            }
+            if matches.count == 1, let device = matches.first {
+                ids[i] = device.id
+                cameraNames[device.id] = device.name
+            }
+        }
+    }
+
+    func chooseCamera(_ uid: String, for i: Int) {
+        guard !locked, slots.contains(i), ids[i] != uid else { return }
+        guard uid.isEmpty || !wanted.contains(where: { $0 != i && ids[$0] == uid }) else {
+            notice = "此相机已分配给其他机位"
+            return
+        }
+        let joinLive = !wanted.isEmpty || !outputs.isEmpty || recording
+        awaitingCameras.remove(i)
+        if uid.isEmpty {
+            stop(i)
+            unboundCameras.insert(i)
+            ids[i] = ""
+            return
+        }
+        unboundCameras.remove(i)
+        if assigned(i) { cameras[i].stop() } // Keep clean windows attached during a replacement.
+        for other in ids.indices where ids[other] == uid { ids[other] = "" }
+        ids[i] = uid
+        if joinLive { start(i) }
+    }
+
     private func changed(_ i: Int, _ state: LiveCameraPreviewStatus) {
+        let wasRunning = running(i)
         status[i] = state
         if reconfiguring.contains(i) {
             switch state {
@@ -502,24 +671,23 @@ final class LiveStudio: ObservableObject {
         }
         if case .running = state {
             retry[i] = nil
-            if !running(scene.primary) && !wanted.contains(scene.primary) { scene.primary = i }
-            notice = "\(active.count) 路信号 · 1–3 跟随 · 4–6 仅画面 · 0 机身声"
+            lastFrame[i] = now
+            notice = "\(active.count) 路信号 · 1–3 单机位 · Z X C B N M 画中画 · 4–6 仅画面"
         } else {
             hardware[i] = nil
             latest[i] = nil
             programEngine?.clearSlot(i)
             gpuStats.reset(slot: i)
             clean[i].contents = nil
+            counts[i] = 0
+            lastFrame[i] = 0
             fps[i] = 0
             scopes[i] = nil
             cameras[i].setCSTBypassed(false)
             revision += 1
-            if scene.primary == i, let next = active.first { scene.primary = next }
             let hasAnyFrame = !latest.isEmpty || (programEngine?.rings.contains(where: { $0.latest() != nil }) ?? false)
             if !hasAnyFrame {
                 program.contents = nil
-                previous = nil
-                current = nil
                 clean[4].contents = nil
                 clean[5].contents = nil
                 programReady = false
@@ -527,11 +695,41 @@ final class LiveStudio: ObservableObject {
             }
             if case .failed(let error) = state {
                 notice = "\(Self.labels[i]) · \(error)"
-                if AVCaptureDevice.authorizationStatus(for: .video) == .authorized { retry[i] = now + 4 }
+                let auth = AVCaptureDevice.authorizationStatus(for: .video)
+                if wanted.contains(i) && (syntheticCapture || auth == .authorized || auth == .notDetermined) {
+                    retry[i] = now + 4
+                }
             }
         }
+        if !wanted.isEmpty && (wasRunning || running(i) || retry[i] != nil) { updateProgramAfterCameraChange(i) }
         updateSleepAssertion()
         summary()
+    }
+
+    // Keep the chosen fallback on-air when a camera returns. In PiP, store the
+    // same replacement inset the renderer would show so iPhone AFV follows it.
+    private func updateProgramAfterCameraChange(_ slot: Int) {
+        guard let first = active.first else { return }
+        func connecting(_ i: Int) -> Bool {
+            switch status[i] {
+            case .starting, .requestingPermission: return true
+            default: return false
+            }
+        }
+        var next = scene
+        if !running(next.primary) {
+            guard !connecting(next.primary) else { return }
+            if next.inset == first { next.inset = next.primary }
+            next.primary = first
+        }
+        if next.layout == .inset && !connecting(next.inset) && (!running(next.inset) || next.inset == next.primary),
+           let alternate = active.first(where: { $0 != next.primary }) {
+            next.inset = alternate
+        }
+        let changedPrimary = next.primary != scene.primary
+        let changedInset = next.layout == .inset && (next.inset != scene.inset || next.inset == slot)
+        if scene != next { scene = next }
+        if changedPrimary || (next.primary == 2 && changedInset) { applyFollowAudio() }
     }
 
     func chooseMode(_ next: LiveCaptureMode, for slot: Int) {
@@ -548,21 +746,35 @@ final class LiveStudio: ObservableObject {
 
     func startAll() {
         guard !locked else { return }
+        unboundCameras.removeAll()
         matchInputs()
         for i in slots where !ids[i].isEmpty && !running(i) { start(i) }
-        if wanted.isEmpty { notice = "未自动匹配到相机，请在右侧选择视频设备" }
+        if wanted.isEmpty {
+            notice = "未自动匹配到相机，请在右侧选择视频设备"
+        } else {
+            awaitingCameras = Set(slots.filter { ids[$0].isEmpty })
+        }
     }
     func start(_ i: Int) {
-        guard !locked, !ids[i].isEmpty, !running(i) else { return }
+        guard !locked, slots.contains(i), !ids[i].isEmpty, !running(i) else { return }
         guard !wanted.contains(where: { $0 != i && ids[$0] == ids[i] }) else {
             notice = "此相机已分配给其他机位"
             return
         }
+        if wanted.isEmpty && !syntheticCapture { cameras[0].refreshSources() }
+        awaitingCameras.remove(i)
         wanted.insert(i)
+        beginCapture(i)
+    }
+
+    private func beginCapture(_ i: Int) {
+        guard wanted.contains(i) else { return }
+        if let source = sources.first(where: { $0.id == ids[i] }) { cameraNames[source.id] = source.name }
         retry[i] = nil
         cameras[i].setOrientation(orientation[i])
         cameras[i].setSupersampleFilter(supersampleFilter)
-        cameras[i].start(cameraID: ids[i])
+        if syntheticCapture { cameras[i].startSynthetic(cameraID: ids[i]) }
+        else { cameras[i].start(cameraID: ids[i]) }
         programEngine?.start()
         updateSleepAssertion()
         ensureClock()
@@ -570,6 +782,8 @@ final class LiveStudio: ObservableObject {
     func stop(_ i: Int) {
         guard !locked else { return }
         wanted.remove(i)
+        awaitingCameras.remove(i)
+        if wanted.isEmpty { awaitingCameras.removeAll() }
         reconfiguring.remove(i)
         retry[i] = nil
         cameras[i].stop()
@@ -583,13 +797,13 @@ final class LiveStudio: ObservableObject {
         PluginWindowManager.shared.closeAll()
         if recording { stopRecord() }
         for i in Array(outputs) { toggleWindow(i) }
+        wanted.removeAll() // Do not cut or reroute AFV while tearing down the whole studio.
         for i in 0..<4 { stop(i) }
         stopAudio()
         programEngine?.stop()
         programEngine?.clearAll()
         timer?.invalidate()
         timer = nil
-        previous = nil
         telemetry = LiveProgramTelemetry()
         updateSleepAssertion()
         notice = "已停止采集和输出"
@@ -678,9 +892,9 @@ final class LiveStudio: ObservableObject {
     @discardableResult
     func addCustomAudioTrack() -> LiveTrackRef {
         guard !locked && !audioPending else { return .master }
-        let track = LiveCustomTrack(name: nextName("音频轨", names: mix.customTracks.map(\.name)))
+        let track = LiveCustomTrack(name: nextName("音频轨", names: mix.customTracks.map(\.name)), mute: mixing || mix.desk.follow)
         mix.customTracks.append(track)
-        notice = "已新增「\(track.name)」" + (mixing ? "，请停止混音后绑定输入源" : "，请在右侧绑定输入源")
+        notice = "已新增「\(track.name)」，请在右侧绑定输入源" + (track.mute ? "，核对后再解除静音" : "")
         return .customAudio(track.id)
     }
 
@@ -701,7 +915,7 @@ final class LiveStudio: ObservableObject {
         switch ref {
         case .builtIn, .music:
             taps.cancel()
-            if ref == .music { music.pause(); updateMusic() }
+            if ref == .music { music.pause(immediate: true); updateMusic() }
             mix.setRemoved(true, for: ref)
             notice = "已移除「\(name)」，可从「恢复轨道」找回"
         case .customAudio(let id):
@@ -828,8 +1042,11 @@ final class LiveStudio: ObservableObject {
     // MARK: - Device Bindings & AFV Routing
 
     // Device bindings are explicit after an operator edits them, including Off.
+    func canBindInput(_ uid: String) -> Bool {
+        !locked && !audioPending && (!mixing || inputCount(forUID: uid) == 0)
+    }
     func setInput(_ i: Int, _ uid: String) {
-        guard !locked && !mixing && !audioPending && !mix.isRemoved(.builtIn(i)) else { return }
+        guard canBindInput(mix.strips[i].uid), !mix.isRemoved(.builtIn(i)) else { return }
         var next = mix
         let p4 = i == 1 || i == 3
         let other = 4 - i
@@ -856,7 +1073,7 @@ final class LiveStudio: ObservableObject {
     }
     var sharedPocket: Bool { mix.shared(inputCount(1)) }
     func label(_ i: Int) -> String {
-        if (i == 1 || i == 3) && sharedPocket { return i == 1 ? "P4 共用 K" : "P4 共用 0" }
+        if i == 3 && sharedPocket { return "P4 共用输入" }
         return LiveMix.labels[i]
     }
     var audioSummary: String {
@@ -866,6 +1083,7 @@ final class LiveStudio: ObservableObject {
     }
     func muteTrack(_ i: Int) {
         guard !mix.isRemoved(.builtIn(i)) else { notice = "\(label(i)) 已移除，保持原混音"; return }
+        pendingFollowTrack = nil
         mix.toggleMute(i, pocketChannels: inputCount(1))
         notice = "\(label(i)) · \(mix.strips[i].mute ? "静音" : "加入节目")"
     }
@@ -880,15 +1098,58 @@ final class LiveStudio: ObservableObject {
             notice = "\(label(i)) 无可用声道，保持原混音"
             return
         }
-        mix.select(i)
-        notice = sharedPocket && (i == 1 || i == 3) ? "Pocket 仅有共用输入，机身和 Mic 2 不能分离" :
-            "\(mixing ? "主音" : "预选") · \(label(i)) · \(mix.desk.fadeMS) ms"
+        var next = mix
+        next.select(i)
+        // AFV closes every other input, including custom mics. Music and the
+        // Aux buses feeding the selected pair keep their own controls.
+        for n in next.customTracks.indices { next.customTracks[n].mute = true }
+        mix = next
+        notice = "\(mixing ? "主音" : "预选") · \(label(i)) · 声音交叉叠化 0.5 秒"
+        if sharedPocket && (i == 1 || i == 3) { notice += " · P4 共用输入" }
     }
+
+    // An iPhone single uses Pocket audio. In PiP it borrows the inset camera's mics.
+    var followTrack: Int? {
+        switch scene.primary {
+        case 0, 1: return scene.primary
+        case 2: return scene.layout == .inset && scene.inset == 0 && running(0) ? 0 : 1
+        default: return nil
+        }
+    }
+
+    func applyFollowAudio() {
+        guard mix.desk.follow, let track = followTrack else { return }
+        taps.cancel()
+        pendingFollowTrack = !canSend(track) && !available(track) && !mix.isRemoved(.builtIn(track)) ? track : nil
+        followAudio(track)
+    }
+
+    func setFollow(_ enabled: Bool) {
+        guard !locked else { return }
+        pendingFollowTrack = nil
+        mix.desk.follow = enabled
+        if enabled { applyFollowAudio() }
+        else { notice = "手动混音 · 切换画面时保留当前声音" }
+    }
+
     func handle(_ key: LiveKey) {
         switch key {
         case .cut(let i, let follow):
             take(i, follow: follow)
+        case .pictureInPicture(let primary, let inset):
+            guard running(primary), running(inset) else {
+                notice = "画中画需要机位 \(primary + 1) 和 \(inset + 1) 同时在线，保持当前节目"
+                return
+            }
+            var next = scene
+            next.layout = .inset
+            next.primary = primary
+            next.inset = inset
+            scene = next
+            if mix.desk.follow { applyFollowAudio() }
+            else { notice = "画中画 · 主 \(primary + 1) / 副 \(inset + 1) · 声音不变" }
         case .body:
+            pendingFollowTrack = nil
             taps.cancel()
             followAudio(3)
         case .layer(let i):
@@ -898,24 +1159,30 @@ final class LiveStudio: ObservableObject {
             }
         }
     }
+
     func take(_ i: Int, follow: Bool = true) {
         guard running(i) else { notice = "机位 \(i + 1) 未启动，保持当前画面和声音"; return }
-        if i < 3 && follow && mix.desk.follow {
-            taps.cancel()
-            followAudio(i)
-        } else {
-            notice = "只切画面 · \(name(i)) · 声音不变"
+        var next = scene
+        next.layout = .single
+        if next.inset == i && next.primary != i { next.inset = next.primary }
+        next.primary = i
+        scene = next
+        // The same key after a picture-only cut must still select its pair.
+        if i < 3 && follow && mix.desk.follow { applyFollowAudio() }
+        else { pendingFollowTrack = nil; notice = "只切画面 · \(name(i)) · 声音不变" }
+    }
+
+    func setLayout(_ layout: LiveLayout, inset: Int? = nil) {
+        guard !locked else { return }
+        var next = scene
+        next.layout = layout
+        if layout == .inset {
+            let choices = active.filter { $0 != scene.primary }
+            let target = inset ?? scene.inset
+            next.inset = choices.contains(target) ? target : (choices.first ?? target)
         }
-        // Pressing 2 after a picture-only 5 must still change the audio.
-        guard i != scene.primary else { return }
-        previous = nil
-        if scene.fade && scene.layout != .mosaic {
-            previous = current
-            lastCut = now
-            programEngine?.triggerDissolve(duration: 0.30)
-        }
-        if scene.inset == i { scene.inset = scene.primary }
-        scene.primary = i
+        scene = next
+        if layout != .mosaic { applyFollowAudio() }
     }
 
     // MARK: - Reference-Only Local Music Playlist (Never Copies Files)
@@ -1070,15 +1337,19 @@ final class LiveStudio: ObservableObject {
                 fps = counts.map { Int((Double($0) / elapsed).rounded()) }
                 counts = [0, 0, 0, 0]
             }
-            if t - checkedDevices > 3 && audioWanted { refreshAudio() }
+            if t - checkedDevices > 1.8 && (audioWanted || !wanted.isEmpty || !outputs.isEmpty) { refreshAudio() }
+            // Some UVC devices notify before their discovery entry is ready.
+            if !syntheticCapture && !wanted.isEmpty && active.count < slots.count && t - checkedCameras > 3 {
+                checkedCameras = t
+                cameras[0].refreshSources()
+            }
             for i in wanted {
                 if running(i) && lastFrame[i] > 0 && t - lastFrame[i] > 3 {
                     cameras[i].stop()
                     retry[i] = t
                 }
                 if let date = retry[i], t >= date, sources.contains(where: { $0.id == ids[i] }) {
-                    retry[i] = nil
-                    cameras[i].start(cameraID: ids[i])
+                    beginCapture(i)
                 }
             }
         }
@@ -1100,12 +1371,9 @@ final class LiveStudio: ObservableObject {
         guard !rendering else { return }
         rendering = true
         let config = scene, frames = latest, generation = revision
-        let transition = min(1, (t - lastCut) / 0.30)
-        if transition >= 1 { previous = nil }
-        let old = previous
         let vertical = outputs.contains(5) && !config.vertical
         compositor.async { [weak self] in
-            let image = config.render(frames, previous: old, progress: transition)
+            let image = config.render(frames)
             var alt = config
             alt.vertical = true
             let second = vertical ? alt.render(frames) : nil
@@ -1113,7 +1381,6 @@ final class LiveStudio: ObservableObject {
                 guard let self else { return }
                 self.rendering = false
                 guard let image, generation == self.revision else { return }
-                self.current = image
                 self.program.contents = image
                 if !self.programReady { self.programReady = true }
                 if self.outputs.contains(4) { self.clean[4].contents = image }
@@ -1183,15 +1450,15 @@ final class LiveStudio: ObservableObject {
 
     func startSyntheticSlot(_ slot: Int, cameraID: String) {
         guard cameras.indices.contains(slot) else { return }
+        syntheticCapture = true
         ids[slot] = cameraID
         wanted.insert(slot)
-        retry[slot] = nil
-        cameras[slot].setOrientation(orientation[slot])
-        cameras[slot].setSupersampleFilter(supersampleFilter)
-        cameras[slot].startSynthetic(cameraID: cameraID)
-        programEngine?.start()
-        updateSleepAssertion()
-        ensureClock()
+        beginCapture(slot)
+    }
+
+    func updateSyntheticSources(_ devices: [LiveCameraSource]) {
+        syntheticCapture = true
+        updateSources(devices)
     }
 
     func injectSyntheticFrame(_ pixelBuffer: CVPixelBuffer, slot: Int) {
@@ -1210,9 +1477,14 @@ final class LiveStudio: ObservableObject {
             snapshotMix.desk.playlist = music.status.playlist
             snapshotMix.desk.musicLoopMode = music.status.loopMode
             audio.plugins.captureAllStates(into: &snapshotMix)
+            let videoNames = ids.map { uid -> String in
+                guard let name = cameraNames[uid], !sources.contains(where: { $0.name == name && $0.id != uid }) else { return "" }
+                return name
+            }
             let preset = LivePreset(
                 devices: ids, orientations: orientation, grades: grades, mix: snapshotMix, scene: scene, fourth: fourth,
-                supersampleFilter: supersampleFilter, monitorHalfRate: monitorHalfRate
+                supersampleFilter: supersampleFilter, monitorHalfRate: monitorHalfRate,
+                cameraNames: videoNames, audioInputNames: boundAudioNames()
             )
             if let encoded = try? JSONEncoder().encode(preset) {
                 UserDefaults.standard.set(encoded, forKey: key)
@@ -1230,14 +1502,23 @@ final class LiveStudio: ObservableObject {
             }
             PluginWindowManager.shared.closeAll()
             ids = p.devices
+            unboundCameras.removeAll()
+            cameraNames.removeAll()
+            for (id, name) in zip(ids, p.cameraNames ?? []) where !id.isEmpty && !name.isEmpty {
+                cameraNames[id] = name
+            }
+            matchCameras()
             grades = p.grades
             orientation = p.orientations
             scene = p.scene
             var loaded = p.mix
             loaded.prepareForRecall()
+            pendingFollowTrack = nil
             manualSources = Set(loaded.strips.indices)
             manualDestination = true
+            audioNames = p.audioInputNames ?? [:]
             mix = loaded
+            matchAudioInputs()
             music.clearPlaylist()
             music.restorePlaylist(loaded.desk.playlist, loopMode: loaded.desk.musicLoopMode)
             updateMusic()

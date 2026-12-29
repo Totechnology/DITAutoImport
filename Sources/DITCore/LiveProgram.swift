@@ -17,7 +17,6 @@ public struct LiveScene: Equatable, Codable, Sendable {
         set { ultraHD = false }
     }
     public var fillVertical = false
-    public var fade = false
     public init() {}
     public var geometry: LiveVideoGeometry {
         let size: LiveVideoGeometry = .landscape16x9
@@ -57,12 +56,12 @@ public struct LiveScene: Equatable, Codable, Sendable {
         }
     }
 
-    public func render(_ frames: [Int:CGImage], previous: CGImage? = nil, progress: Double = 1) -> CGImage? {
+    public func render(_ frames: [Int:CGImage]) -> CGImage? {
         let targets = tiles(frames.keys.sorted())
         guard !targets.isEmpty else { return nil }
         let size = geometry
         if targets.count == 1, let image = frames[targets[0].0],
-           image.width == size.pixelWidth, image.height == size.pixelHeight, progress >= 1 { return image }
+           image.width == size.pixelWidth, image.height == size.pixelHeight { return image }
         let bounds = CGRect(x:0,y:0,width:size.pixelWidth,height:size.pixelHeight)
         let background = CIImage(color: .black).cropped(to:bounds)
         var composite = background
@@ -76,12 +75,6 @@ public struct LiveScene: Equatable, Codable, Sendable {
                                               tx:dst.minX,ty:dst.minY)
             let tile = image.clampedToExtent().transformed(by:transform).cropped(to:rect.intersection(dst))
             composite = tile.composited(over:composite)
-        }
-        if let previous, progress < 1, previous.width == size.pixelWidth, previous.height == size.pixelHeight {
-            let old = CIImage(cgImage:previous,options:[.colorSpace:NSNull()])
-            composite = old.applyingFilter("CIDissolveTransition",parameters:[
-                kCIInputTargetImageKey:composite,kCIInputTimeKey:max(0,progress)
-            ]).cropped(to:bounds)
         }
         return HardwareAccelerator.shared.metalCIContext.createCGImage(composite,from:bounds,format:.RGBA8,
             colorSpace:CGColorSpace(name:CGColorSpace.itur_709))

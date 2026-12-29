@@ -2,13 +2,13 @@
 
 <img src="Resources/Assets/app_icon.png" width="112" height="112" alt="DITAutoImport Icon" />
 
-# DIT Auto Import (DITAutoImport) `v3.5.0`
+# DIT Auto Import (DITAutoImport) `v3.6.0`
 
 **macOS 原生多盘极速安全导卡 · Apple 实况照片合成 · ProRes & 全厂商 Log 色彩还原 · 12 款胶片 LUT 调色 · 4K 超采 1080p30 多机位直播导播台**
 
 *Zero-risk multi-destination camera card offload, DJI 3.04s Live Photo maker, ProRes / CST transcoder, 12-film-LUT 120fps studio, and 4K-to-1080p30 zero-copy Metal multicam live switcher & virtual audio mixer for macOS.*
 
-[![Release v3.5.0](https://img.shields.io/badge/Release-v3.5.0-E2551D?style=flat-square)](../../releases)
+[![Release v3.6.0](https://img.shields.io/badge/Release-v3.6.0-E2551D?style=flat-square)](../../releases)
 [![macOS 13+](https://img.shields.io/badge/macOS-13.0%2B-1C1C1E?style=flat-square&logo=apple)](https://www.apple.com/macos/)
 [![Universal Binary](https://img.shields.io/badge/Arch-Universal%20(Apple%20Silicon%20%2B%20Intel)-0D9488?style=flat-square)](#安装使用-installation)
 [![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-F05138?style=flat-square&logo=swift)](https://swift.org)
@@ -22,7 +22,7 @@
 
 外出与片场拍摄把相机卡插上 Mac 时，摄影师与 DIT 最常遇到五大痛点：**误删原片、单盘拷卡慢且怕坏盘、文件夹命名混乱、大疆 Pocket 3 秒实况导进 iPhone 不会动、USB 连相机监看 S-Log3/C-Log3 灰片发灰看不准曝光色彩**。
 
-**DITAutoImport `v3.5.0`** 采用纯原生 Swift / AppKit + SwiftUI 与 Metal GPU 打造（**纯暖瓷白 `#F8F8F5` + 釉面陶瓷质感按键**工业美学，零卡顿 120Hz 交互），在一套轻量原生应用内集齐 **「导卡 · 还原 · LUT · 直播 · 设置归档中心」**：
+**DITAutoImport `v3.6.0`** 采用纯原生 Swift / AppKit + SwiftUI 与 Metal GPU 打造（**纯暖瓷白 `#F8F8F5` + 釉面陶瓷质感按键**工业美学，零卡顿 120Hz 交互），在一套轻量原生应用内集齐 **「导卡 · 还原 · LUT · 直播 · 设置归档中心」**：
 
 - **源卡 100% 只读 + 多盘同步双拷**：绝不修改或删除源存储卡任何字节；支持单次读卡并发写入多块硬盘（`A + B + C…`），常用多盘路径一键存为预设。
 - **全文件多线程极速流式拷贝 + 每满 `3 GB` 轻量抽样校验**：多线程并发流式写入（实测 `1,200` 文件仅 `0.55s`、`2,100+ 文件/秒`），源端读取时零额外 I/O 同步计算采样摘要，每满 `3 GB` 自动执行首/中/尾轻量分片校验，遇到坏块自动重拷修复（支持 `MD5` / `SHA-256`）。
@@ -32,11 +32,13 @@
 - **离线色彩处理（`v2.2` 重写）**：Log → 显示渲染改为 **相机线性 → `AP1` → `ACES` 参考色域压缩 (`RGC`) → `Rec.2020` → `AgX` base → 输出 OETF**，超色域颜色被"压缩"而不是"裁掉"，高光自然向白去饱和；同时修正 `DJI D-Log` 偏移常数（原来整体暗约 `2.5` 档）并换用 Pocket 3 实测拟合的 `D-Log M` 曲线与原生色域。
 - **4K→1080p30 零拷贝 Metal 多机位直播与专属虚拟声卡**：支持三路相机（可扩四路）4K 输入实时 GPU 融合超采至 1080p 4:4:4（Catmull-Rom / Mitchell / Lanczos-3 / Box 可选 + 33³ 四面体 3D LUT + ±0.5 LSB 抖动）、4K 竖屏直裁超采（1215×2160→1080×1920）、固定 30.000fps 节目时钟，以及与监看共享 `IOSurface` 的纯净输出窗口；内置专属 macOS 虚拟声卡驱动 **「DIT 的声音采集」**（48 kHz 立体声）、0–300 ms 推流音画同步延迟、可增删音频轨和 Aux 的窄条调音台、True Peak 真峰值电平表和爆音提示、第三方 AU 插件（Inserts A–D）、引用式背景音乐歌单、独立耳机独听（Cue）与零拷贝 H.264 MOV 录制。详细接线见 [直播接线与检查](docs/LiveStudio.md)。
 
-## v3.5.0 直播更新
+## v3.6.0 直播更新
 
-![混音台真峰值表与节目监看，使用内置样片和示例电平](site-feed/quad-1.webp)
+![直播画中画快捷键和声音跟随，使用内置样片与示例信号](site-feed/quad-1.webp)
 
-- **Program** · 修复双机有信号、右下角 PGM 却灰屏的问题。监看和独立节目窗口共用同一帧。点选机位可调整设置，按 `1` 或 `2` 切换播出画面。
+- **画面直切，声音交叉叠化 0.5 秒**。AFV 开启时，`1` 选 A6700 和 TX3/4，`2` 选 Pocket 4 和 TX1/2，`3` 选 iPhone 画面和 TX1/2。关闭 AFV 可独立搭配麦克风。
+- **六组画中画**。按 `Z / X / C / B / N / M` 直接选主副机位，也能在「输出」面板点击对应组合。[查看主副画面和麦克风对照表](docs/LiveStudio.md#导播快捷键与声音跟随)。
+- **输出中接入相机**。相机掉线时保留机位和节目窗口。有其他可用机位时切到备用画面，原机恢复后可手动切回。混音时可给空轨或离线输入绑定设备。
 - **增删轨道** · 混音台支持新增音频轨和 Aux，选中轨道后可删除。内置轨道可恢复，恢复时默认静音。已绑定设备的输入轨请先停止混音再移除。
 - **True Peak** · 窄轨和固定主混音表使用 4 倍过采样显示 dBTP。达到 0 dBTP 时红色警告保留约 2 秒，点底部提示可定位轨道。推子下方的 dB 表示增益。
 
@@ -103,7 +105,7 @@
 ## 安装使用 Installation
 
 ### 方式 A：直接下载 `.dmg` 安装（推荐 · Apple Silicon & Intel 通用）
-1. 下载 [DITAutoImport-v3.5.0-Universal.dmg](https://github.com/Totechnology/DITAutoImport/releases/download/v3.5.0/DITAutoImport-v3.5.0-Universal.dmg)，双击挂载后将 **`DITAutoImport.app`** 拖入 **`Applications`** 文件夹。
+1. 下载 [DITAutoImport-v3.6.0-Universal.dmg](https://github.com/Totechnology/DITAutoImport/releases/download/v3.6.0/DITAutoImport-v3.6.0-Universal.dmg)，双击挂载后将 **`DITAutoImport.app`** 拖入 **`Applications`** 文件夹。
 2. **首次打开若遇到 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」**：
    因个人开源分发未附加付费 Apple 公证证书，在终端执行一条命令放行即可：
    ```bash
@@ -128,7 +130,7 @@ swift run DITSelfTest
 ./scripts/build-dmg.sh
 ```
 
-> 构建产物：`build/DITAutoImport.app` 与 `build/DITAutoImport-v3.5.0-Universal.dmg`（附 `.sha256` 校验文件）。
+> 构建产物：`build/DITAutoImport.app` 与 `build/DITAutoImport-v3.6.0-Universal.dmg`（附 `.sha256` 校验文件）。
 
 ---
 

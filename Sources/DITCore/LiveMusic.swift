@@ -114,6 +114,42 @@ private final class MusicFile {
     }
 }
 
+/// One stream of decoded, interleaved 48 kHz PCM. When the operator
+/// changes title the old stream can finish its fade from buffered PCM,
+/// without keeping its file open or decoding on the audio thread.
+private final class MusicBuffer {
+    var gain = LiveGainRamp(0)
+    private var chunks = [[Float]]()
+    private var offset = 0
+    private(set) var frames = 0
+
+    func append(_ block: [Float]) {
+        chunks.append(block)
+        frames += block.count / 2
+    }
+
+    @discardableResult
+    func mix(into out: inout [Float], count: Int, hold: Bool = false) -> Int {
+        let limit = gain.target == 0 ? min(count, gain.remaining) : count
+        var written = 0
+        while written < limit, let first = chunks.first {
+            let length = min(limit - written, first.count / 2 - offset)
+            for f in 0..<length {
+                let level = hold ? gain.current : gain.advance()
+                let src = (offset + f) * 2
+                let dst = (written + f) * 2
+                out[dst] += first[src] * level
+                out[dst + 1] += first[src + 1] * level
+            }
+            offset += length
+            written += length
+            if offset * 2 == first.count { chunks.removeFirst(); offset = 0 }
+        }
+        frames -= written
+        return written
+    }
+}
+
 public final class LiveMusicDeck: @unchecked Sendable {
     private let decoder = DispatchQueue(label: "dit.music.decode", qos: .userInitiated)
     private let lock = NSLock()
@@ -122,8 +158,9 @@ public final class LiveMusicDeck: @unchecked Sendable {
     private var generation = 0
     private var pending = false
     private var ended = false
-    private var chunks = [[Float]]()
-    private var offset = 0
+    private var current = MusicBuffer()
+    private var tails = [MusicBuffer]()
+    private static let fadeFrames = 48 * LiveDesk.crossfadeMS
 
     public init() {}
     public var status: LiveMusicState { lock.withLock { state } }
@@ -207,8 +244,7 @@ public final class LiveMusicDeck: @unchecked Sendable {
             state.playlist.remove(at: idx)
             if state.playlist.isEmpty {
                 generation += 1
-                chunks.removeAll()
-                offset = 0
+                retireCurrent()
                 ended = false
                 pending = false
                 state.currentIndex = nil
@@ -236,8 +272,7 @@ public final class LiveMusicDeck: @unchecked Sendable {
     public func clearPlaylist() {
         lock.withLock {
             generation += 1
-            chunks.removeAll()
-            offset = 0
+            retireCurrent()
             ended = false
             pending = false
             state.playlist.removeAll()
@@ -293,12 +328,21 @@ public final class LiveMusicDeck: @unchecked Sendable {
                 return
             }
             guard state.ready else { return }
-            if ended && chunks.isEmpty { startRead(0, file: nil) }
+            if ended && current.frames == 0 { startRead(0, file: nil) }
             state.playing = true
         }
     }
 
-    public func pause() { lock.withLock { state.playing = false } }
+    public func pause(immediate: Bool = false) {
+        lock.withLock {
+            state.playing = false
+            if immediate {
+                // Mixer shutdown and track removal must leave no stale tail.
+                current.gain = LiveGainRamp(0)
+                tails.removeAll()
+            }
+        }
+    }
 
     public func stop() {
         lock.withLock {
@@ -330,12 +374,21 @@ public final class LiveMusicDeck: @unchecked Sendable {
         }
     }
 
+    private func retireCurrent() {
+        if current.gain.current > 0 && current.frames > 0 {
+            tails.append(current)
+        }
+        // A second cut while fading starts at the actual gain of each
+        // still audible source. No buffered audio is replayed.
+        for stream in tails { stream.gain.set(0, restart: true) }
+        current = MusicBuffer()
+    }
+
     // Called under lock. Every transport change invalidates in-flight reads.
     private func startRead(_ seconds: Double, file: URL?) {
         generation += 1
         let token = generation
-        chunks.removeAll()
-        offset = 0
+        retireCurrent()
         ended = false
         pending = true
         state.seconds = seconds
@@ -373,14 +426,17 @@ public final class LiveMusicDeck: @unchecked Sendable {
                 let block = try source.read()
                 let more = lock.withLock { () -> Bool in
                     guard generation == token else { return false }
-                    state.loading = false
                     if block.isEmpty {
+                        state.loading = false
                         ended = true
                         pending = false
                         return false
                     }
-                    chunks.append(block)
-                    pending = chunks.count < 10
+                    current.append(block)
+                    // Publish ready only once a full crossfade is buffered
+                    // (or at EOF for clips shorter than half a second).
+                    if current.frames >= Self.fadeFrames { state.loading = false }
+                    pending = current.frames < Self.fadeFrames * 3
                     return pending
                 }
                 if !more { return }
@@ -396,48 +452,49 @@ public final class LiveMusicDeck: @unchecked Sendable {
     /// Zero-allocation pull into a caller-owned stereo buffer. Returns true when active music samples were written.
     package func pull(into out: inout [Float], frames: Int) -> Bool {
         lock.withLock {
-            guard state.playing, !state.loading else { return false }
+            let playing = state.playing && !state.loading
+            guard playing || (current.frames > 0 && current.gain.current > 0) || !tails.isEmpty else { return false }
             let needed = frames * 2
             if out.count != needed { out = [Float](repeating: 0, count: needed) }
             else { out.withUnsafeMutableBufferPointer { $0.initialize(repeating: 0) } }
-            var i = 0
-            while i < needed, let first = chunks.first {
-                let size = min(needed - i, first.count - offset)
-                out.replaceSubrange(i..<(i + size), with: first[offset..<(offset + size)])
-                offset += size
-                i += size
-                if offset == first.count { chunks.removeFirst(); offset = 0 }
-            }
-            state.seconds = min(state.duration, state.seconds + Double(i) / 96000)
-            if chunks.isEmpty && ended {
-                switch state.loopMode {
-                case .single:
-                    startRead(0, file: nil)
-                case .list:
-                    if !state.playlist.isEmpty {
-                        let next = ((state.currentIndex ?? -1) + 1) % state.playlist.count
-                        let track = state.playlist[next]
-                        state.currentIndex = next
-                        state.name = track.url.lastPathComponent
-                        state.duration = 0
-                        startRead(0, file: track.url)
-                    } else {
-                        startRead(0, file: nil)
-                    }
-                case .off:
-                    if let cur = state.currentIndex, cur + 1 < state.playlist.count {
-                        let next = cur + 1
-                        let track = state.playlist[next]
-                        state.currentIndex = next
-                        state.name = track.url.lastPathComponent
-                        state.duration = 0
-                        startRead(0, file: track.url)
-                    } else {
+
+            // Preserve the full overlap if decoding the next title takes
+            // several mixer ticks. Once the reserve runs low, fade to silence.
+            let hold = state.playing && state.loading &&
+                tails.allSatisfy { $0.frames >= Self.fadeFrames + frames && $0.gain.remaining == Self.fadeFrames }
+            for stream in tails { stream.mix(into: &out, count: frames, hold: hold) }
+            tails.removeAll { $0.frames == 0 || $0.gain.current < 0.000001 }
+            current.gain.set(playing ? 1 : 0)
+            let consumed = current.mix(into: &out, count: frames)
+            state.seconds = min(state.duration, state.seconds + Double(consumed) / 48000)
+            guard playing else { return true }
+
+            // Start the next title while the old one still has PCM to
+            // overlap. Short clips never skip straight past their intro.
+            if ended, current.frames <= Self.fadeFrames,
+               current.frames == 0 || state.seconds >= Double(LiveDesk.crossfadeMS) / 1000 {
+                let index = state.currentIndex ?? -1
+                let next = index + 1
+                if state.loopMode != .single && state.playlist.count > 1 &&
+                    (next < state.playlist.count || state.loopMode == .list) {
+                    let nextIndex = next % state.playlist.count
+                    let track = state.playlist[nextIndex]
+                    state.currentIndex = nextIndex
+                    state.name = track.url.lastPathComponent
+                    state.duration = 0
+                    startRead(0, file: track.url)
+                } else if current.frames == 0 {
+                    if state.loopMode == .off {
                         state.seconds = state.duration
                         state.playing = false
+                    } else {
+                        // A single-title loop keeps its level and timing.
+                        let continuing = current.gain
+                        startRead(0, file: nil)
+                        current.gain = continuing
                     }
                 }
-            } else if !pending && !ended && chunks.count < 5 {
+            } else if !pending && !ended && current.frames < Self.fadeFrames * 2 {
                 pending = true
                 let token = generation
                 decoder.async { [weak self] in self?.fill(token) }

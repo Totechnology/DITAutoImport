@@ -125,6 +125,8 @@ public final class LiveCameraPreview {
     }
 
     private let captureQueue = DispatchQueue(label: "io.github.ditautoimport.live-camera", qos: .userInitiated)
+    // Device discovery must continue if a disconnected camera is still blocking stopRunning().
+    private let discoveryQueue = DispatchQueue(label: "io.github.ditautoimport.live-discovery", qos: .userInitiated)
     private let videoFrameQueue = DispatchQueue(label: "io.github.ditautoimport.live-cst-frames", qos: .userInteractive)
     private var frameProcessor: LiveFrameProcessor?
     private var orientation = LiveOrientation()
@@ -220,7 +222,7 @@ public final class LiveCameraPreview {
 
     public func refreshSources() {
         observeDevices()
-        captureQueue.async { [weak self] in
+        discoveryQueue.async { [weak self] in
             let sources = Self.videoDevices()
                 .map { LiveCameraSource(id: $0.uniqueID, name: $0.localizedName) }
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -243,6 +245,12 @@ public final class LiveCameraPreview {
 
     public func stop() {
         endPreview(with: .idle)
+    }
+
+    /// A discovery snapshot may catch a disconnect before AVFoundation posts its notification.
+    package func deviceDisconnected(_ id: String) {
+        guard requestedCameraID == id else { return }
+        endPreview(with: .failed(message: "相机已断开，等待重新连接"))
     }
 
     private func makeProcessor(cameraID: String) -> LiveFrameProcessor {
@@ -605,10 +613,8 @@ public final class LiveCameraPreview {
                 let disconnectedID = name == AVCaptureDevice.wasDisconnectedNotification ? device.uniqueID : nil
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    if let disconnectedID, disconnectedID == self.requestedCameraID {
-                        self.endPreview(with: .failed(message: CaptureError.deviceUnavailable.localizedDescription))
-                    }
-                    self.refreshSources()
+                    if let disconnectedID { self.deviceDisconnected(disconnectedID) }
+                    if self.onSourcesChanged != nil { self.refreshSources() }
                 }
             }
         }

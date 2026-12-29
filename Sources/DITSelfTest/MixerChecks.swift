@@ -3,8 +3,10 @@ import AVFoundation
 import DITCore
 
 func checkMixer() {
+    checkLivePatch()
     checkTrackRemoval()
     checkTruePeak()
+    checkAudioTransitions()
     var m = LiveMix()
     m.strips[0].uid = "Sony"
     m.strips[1].uid = "P4"
@@ -13,9 +15,10 @@ func checkMixer() {
     m.master = 0
     m.desk.phonesDB = 0
     m.desk.musicDB = 0
-    check(m.onAir == [3] && m.desk.follow,"AFV starts on Pocket ambience only")
+    check(m.onAir == [0] && m.desk.follow && m.desk.fadeMS == 500,"AFV starts on Sony TX3/4 with a half-second crossfade")
+    m.select(3)
     check((1...6).allSatisfy { LiveKey(String($0)) == .cut(($0-1)%3,follow:$0<=3) }, "1–3 follow and 4–6 cut picture only")
-    check(LiveKey("0") == .body && LiveKey("J") == .layer(0) && LiveKey("k") == .layer(1) && LiveKey("l") == .layer(2) && LiveKey("x") == nil, "Layer and room shortcuts")
+    check(LiveKey("0") == .body && LiveKey("J") == .layer(0) && LiveKey("k") == .layer(1) && LiveKey("l") == .layer(2) && LiveKey("w") == nil, "Layer and room shortcuts")
     let samples:[[Float]] = [[0.1,0.2],[0.02,0.03,0.1,0.1],[0.08],[0.02,0.03,0.1,0.1]]
     func run(_ dsp:LiveDSP = LiveDSP(),_ n:Int = 1,_ music:[Float] = []) -> LiveBuses {
         let data = samples.map { Array(repeating:$0,count:n).flatMap { $0 } }
@@ -75,12 +78,11 @@ func checkMixer() {
     m.clearSolos()
     m.desk.musicMute = false
     let dsp = LiveDSP()
-    m.desk.fadeMS = 100
     _ = run(dsp)
     m.select(2)
-    let transition = run(dsp,4800)
-    check(near(transition.program[0],0.02) && near(transition.program[4798],0.05) && near(transition.program[9598],0.08), "Sample-accurate 100 ms AFV fade")
-    check((1..<4800).allSatisfy { transition.program[$0*2]>=transition.program[$0*2-2]-0.000001 }, "No gaps or spikes in fade")
+    let transition = run(dsp,24000)
+    check(near(transition.program[0],0.02) && near(transition.program[23998],0.05) && near(transition.program[47998],0.08), "Sample-accurate 500 ms AFV fade")
+    check((1..<24000).allSatisfy { transition.program[$0*2]>=transition.program[$0*2-2]-0.000001 }, "No gaps or spikes in fade")
     m.select(1)
     let mid = run(dsp,2200).program[4398]
     m.select(3)
@@ -165,11 +167,97 @@ func checkMixer() {
     }
 }
 
+private func checkAudioTransitions() {
+    func near(_ a: Float, _ b: Float) -> Bool { abs(a - b) < 0.00001 }
+    var m = LiveMix()
+    m.master = 0
+    m.desk.phonesDB = 0
+    m.desk.musicDB = 0
+    let dsp = LiveDSP()
+    func render(_ n: Int = 480, online: Bool = true) -> LiveBuses {
+        let block = Array(repeating: Float(0.1), count: n)
+        let custom = m.customTracks.first
+        return dsp.render([online ? block : [], block, block, block], channels: [online ? 1 : 0, 1, 1, 1],
+                          settings: m, frames: n, music: Array(repeating: 0.2, count: 2*n),
+                          customBlocks: custom.map { [$0.id: block] } ?? [:],
+                          customChannels: custom.map { [$0.id: 1] } ?? [:])
+    }
+    m.desk.musicMute = true
+    _ = render()
+    m.select(1)
+    _ = render(7_200)
+    m.select(3)
+    let rapid = render(24_000)
+    check(rapid.program.allSatisfy { near($0, 0.1) },
+          "Rapid three-way AFV then 0 keeps unity gain across all 24,000 samples")
+    m.select(0)
+    _ = render(24_000)
+    m.toggleMute(0, pocketChannels: 1)
+    let down = render(12_000)
+    m.toggleMute(0, pocketChannels: 1)
+    let rise = render(24_000)
+    check(near(down.program.last!, 0.05) && near(rise.program.first!, 0.05)
+          && near(rise.program[23_999], 0.075) && near(rise.program.last!, 0.1),
+          "Manual mute and J/K/L reverse continuously at the halfway point")
+    m.strips[0].channelMute[0] = true
+    let oneMic = render(24_000)
+    check(near(oneMic.program[23_999], 0.05) && oneMic.program.last == 0,
+          "Individual transmitter mute fades over 500 ms")
+    m.strips[0].channelMute[0] = false
+    _ = render(24_000)
+    _ = render(online: false)
+    let reconnected = render(24_000)
+    check(near(reconnected.program.first!, 0) && near(reconnected.program[23_999], 0.05)
+          && near(reconnected.program.last!, 0.1), "Reconnected input fades in without resetting the DSP")
+    m.desk.musicSolo = true
+    let solo = render(24_000)
+    m.clearSolos()
+    let release = render(24_000)
+    check(solo.program.allSatisfy { near($0, 0.1) } && near(solo.monitor[23_999], 0.15)
+          && near(solo.monitor.last!, 0.2) && near(release.monitor[23_999], 0.15) && near(release.monitor.last!, 0.1),
+          "Cue in and out blends each source once over 500 ms and never affects Program")
+    m.desk.musicMute = false
+    let bgm = render(24_000)
+    check(near(bgm.program[23_999], 0.2) && near(bgm.program.last!, 0.3), "BGM unmute takes 500 ms")
+    m.strips[0].level = -6
+    check(near(render(576).program.last!, 0.2501187), "Ordinary fader moves retain 12 ms response")
+    m.strips[0].level = 0
+    m.desk.musicMute = true
+    let aux = LiveAuxTrack()
+    m.auxTracks = [aux]
+    m.customTracks = [LiveCustomTrack(outputBusID: aux.id)]
+    _ = render(24_000)
+    m.customTracks[0].mute = true
+    let customMute = render(24_000)
+    m.customTracks[0].mute = false
+    _ = render(24_000)
+    m.auxTracks[0].mute = true
+    let auxMute = render(24_000)
+    m.strips[0].outputBusID = aux.id
+    let bus = render(24_000)
+    check(near(customMute.program[23_999], 0.15) && near(customMute.program.last!, 0.1)
+          && near(auxMute.program[23_999], 0.15) && near(auxMute.program.last!, 0.1)
+          && near(bus.program[23_999], 0.05) && near(bus.program.last!, 0),
+          "Custom input, Aux mute and direct-to-Aux routing each blend over 500 ms")
+
+    m.auxTracks[0].mute = false
+    m.customTracks[0].mute = true
+    m.strips[0].outputBusID = nil
+    _ = render(24_000)
+    m.strips[0].sends = [LiveAuxSend(auxID: aux.id, levelDB: 0)]
+    let send = render(24_000)
+    m.strips[0].sends[0].levelDB = -6
+    let trimmed = render(576)
+    check(near(send.program[23_999], 0.15) && near(send.program.last!, 0.2) && near(trimmed.program.last!, 0.1501187),
+          "Aux send switching takes 500 ms but adjusting the send level takes 12 ms")
+}
+
 private func checkTrackRemoval() {
     var mix = LiveMix()
     mix.strips[0].uid = "Sony"
     mix.strips[1].uid = "Pocket"
     mix.strips[3].uid = "Pocket"
+    mix.select(3)
     mix.strips[1].solo = true
     mix.desk.musicSolo = true
     mix.setRemoved(true, for: .builtIn(1))
@@ -301,11 +389,15 @@ func checkMusicAndTaps() async {
         await wait()
         check(deck.status.ready && !deck.status.playing && abs(deck.status.duration-1)<0.005, "Open local BGM without autoplay \(deck.status.error)")
         deck.play()
+        let start = deck.pull(480)
+        for _ in 0..<48 { _ = deck.pull(480) }
         let audio = deck.pull(480)
-        check(audio.count == 960 && (audio.max() ?? 0)>0.08 && audio[200] == audio[201],"44.1 kHz mono to 48 kHz stereo")
+        check(start.count == 960 && (start.max() ?? 1) < 0.001 && audio.count == 960 &&
+              (audio.max() ?? 0) > 0.08 && audio[200] == audio[201], "44.1 kHz mono to 48 kHz stereo with transport fade-in")
         deck.pause()
+        for _ in 0..<50 { _ = deck.pull(480) }
         let paused = deck.status.seconds
-        check(deck.pull(480).isEmpty && deck.status.seconds == paused,"Paused music does not advance")
+        check(deck.pull(480).isEmpty && deck.status.seconds == paused,"Paused music stops advancing after the 500 ms fade")
         deck.seek(0.8)
         await wait()
         deck.setLoop(true)
@@ -380,6 +472,8 @@ func checkMusicAndTaps() async {
               "Removing active track from playlist advances smoothly without touching source file")
         check(FileManager.default.fileExists(atPath: url.path), "Removing playlist entry never deletes original song file")
 
+        try await checkDeckCrossfade()
+
         // v3.3 Real-Time Audio Unit Plugin Hosting (Apple AU + Third-Party FabFilter/RX Discovery)
         let catalog = LivePluginCatalog.installedEffectPlugins()
         check(!catalog.isEmpty, "LivePluginCatalog discovers installed macOS Audio Unit effects (\(catalog.count) found)")
@@ -444,6 +538,64 @@ func checkMusicAndTaps() async {
             check(hasBin && sandboxSafe, "Bundled DITAudioCapture.driver has valid executable and SandboxSafe Info.plist")
         }
     } catch { check(false,"WAV and music test \(error)") }
+}
+
+@MainActor
+private func checkDeckCrossfade() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    func fixture(_ name: String, value: Float) throws -> URL {
+        let url = dir.appendingPathComponent(name + ".wav")
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        let block = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 144_000)!
+        block.frameLength = block.frameCapacity
+        block.floatChannelData![0].initialize(repeating: value, count: Int(block.frameLength))
+        try file.write(from: block)
+        return url
+    }
+    let deck = LiveMusicDeck()
+    func wait() async {
+        for _ in 0..<250 where deck.status.loading { try? await Task.sleep(for: .milliseconds(10)) }
+    }
+    func near(_ a: Float?, _ b: Float) -> Bool { abs((a ?? -1) - b) < 0.00001 }
+    deck.addTracks([try fixture("a", value: 0.125), try fixture("b", value: 0.25)])
+    await wait()
+    deck.play()
+    _ = deck.pull(24_000)
+    deck.nextTrack()
+    await wait()
+    let cut = deck.pull(24_000)
+    check(cut.count == 48_000 && near(cut.first, 0.125) && near(cut[23_999], 0.1875) && near(cut.last, 0.25),
+          "Switching playlist titles blends actual decoded PCM for 500 ms")
+    deck.previousTrack()
+    await wait()
+    let midpoint = deck.pull(12_000).last
+    deck.selectTrack(at: 1, autoplay: true)
+    await wait()
+    let resumed = deck.pull(24_000)
+    check(near(midpoint, 0.1875) && near(resumed.first, 0.1875) && near(resumed.last, 0.25),
+          "Switching music again midway through a fade preserves both outgoing streams")
+    deck.pause()
+    let pause = deck.pull(24_000)
+    check(pause.count == 48_000 && near(pause.first, 0.25) && near(pause[23_999], 0.125)
+          && near(pause.last, 0) && deck.pull(480).isEmpty, "Music transport pause fades through the next 500 ms of PCM")
+    deck.play()
+    _ = deck.pull(480)
+    deck.pause(immediate: true)
+    check(deck.pull(480).isEmpty, "Closing the mixer drops all music tails immediately")
+    deck.selectTrack(at: 0, autoplay: true)
+    await wait()
+    for _ in 0..<250 {
+        _ = deck.pull(480)
+        try? await Task.sleep(for: .milliseconds(1))
+    }
+    await wait()
+    let automatic = deck.pull(24_000)
+    check(deck.status.currentIndex == 1 && automatic.count == 48_000 && near(automatic.first, 0.125)
+          && near(automatic[23_999], 0.1875) && near(automatic.last, 0.25),
+          "Playlist advances automatically while a full 500 ms of old PCM remains")
 }
 
 private final class MixProbe: @unchecked Sendable {

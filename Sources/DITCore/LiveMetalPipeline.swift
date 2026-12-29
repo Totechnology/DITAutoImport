@@ -108,13 +108,6 @@ private struct CompositeTileParams {
     var _pad: UInt32 = 0
 }
 
-private struct DissolveParams {
-    var progress: Float
-    var outWidth: UInt32
-    var outHeight: UInt32
-    var _pad: UInt32 = 0
-}
-
 private struct PresentDitherParams {
     var dstWidth: UInt32
     var dstHeight: UInt32
@@ -143,7 +136,6 @@ public final class LiveMetalPipeline: @unchecked Sendable {
     private let psoFusedBGRA: MTLComputePipelineState
     private let psoClearBlack: MTLComputePipelineState
     private let psoCompositeTile: MTLComputePipelineState
-    private let psoDissolve: MTLComputePipelineState
     private let psoPresentDither: MTLComputePipelineState
     private let psoThumbnail: MTLComputePipelineState
 
@@ -173,7 +165,6 @@ public final class LiveMetalPipeline: @unchecked Sendable {
               let fBGRA = lib.makeFunction(name: "live_fused_bgra_grade"),
               let fClear = lib.makeFunction(name: "live_clear_black"),
               let fComp = lib.makeFunction(name: "live_composite_tile"),
-              let fDissolve = lib.makeFunction(name: "live_dissolve"),
               let fPresent = lib.makeFunction(name: "live_present_dither"),
               let fThumb = lib.makeFunction(name: "live_make_thumbnail"),
               let pLumaH = try? dev.makeComputePipelineState(function: fLumaH),
@@ -186,7 +177,6 @@ public final class LiveMetalPipeline: @unchecked Sendable {
               let pBGRA = try? dev.makeComputePipelineState(function: fBGRA),
               let pClear = try? dev.makeComputePipelineState(function: fClear),
               let pComp = try? dev.makeComputePipelineState(function: fComp),
-              let pDissolve = try? dev.makeComputePipelineState(function: fDissolve),
               let pPresent = try? dev.makeComputePipelineState(function: fPresent),
               let pThumb = try? dev.makeComputePipelineState(function: fThumb) else {
             return nil
@@ -216,7 +206,6 @@ public final class LiveMetalPipeline: @unchecked Sendable {
         self.psoFusedBGRA = pBGRA
         self.psoClearBlack = pClear
         self.psoCompositeTile = pComp
-        self.psoDissolve = pDissolve
         self.psoPresentDither = pPresent
         self.psoThumbnail = pThumb
         self.dummyLUT = dummy
@@ -759,29 +748,6 @@ public final class LiveMetalPipeline: @unchecked Sendable {
         enc.endEncoding()
     }
 
-    /// Cross-dissolves `previous` -> `current` into `output`.
-    public func encodeDissolve(
-        commandBuffer: MTLCommandBuffer,
-        previous: MTLTexture,
-        current: MTLTexture,
-        output: MTLTexture,
-        progress: Float
-    ) {
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
-        var p = DissolveParams(
-            progress: max(0, min(1, progress)),
-            outWidth: UInt32(output.width),
-            outHeight: UInt32(output.height)
-        )
-        enc.setComputePipelineState(psoDissolve)
-        enc.setTexture(previous, index: 0)
-        enc.setTexture(current, index: 1)
-        enc.setTexture(output, index: 2)
-        enc.setBytes(&p, length: MemoryLayout<DissolveParams>.stride, index: 0)
-        dispatch2D(encoder: enc, pipeline: psoDissolve, width: output.width, height: output.height)
-        enc.endEncoding()
-    }
-
     /// Converts an `rgba16Float` graded texture to 8-bit BGRA (drawable or recording CVPixelBuffer)
     /// with ±0.5 LSB TPDF blue-like interleaved gradient noise dithering.
     public func encodePresentDither(
@@ -880,13 +846,6 @@ public final class LiveMetalPipeline: @unchecked Sendable {
         uint  outWidth;
         uint  outHeight;
         float alpha;
-        uint  _pad;
-    };
-
-    struct DissolveParams {
-        float progress;
-        uint  outWidth;
-        uint  outHeight;
         uint  _pad;
     };
 
@@ -1418,19 +1377,6 @@ public final class LiveMetalPipeline: @unchecked Sendable {
             half4 bg = dstTex.read(gid);
             dstTex.write(half4(mix(bg.rgb, src.rgb, half(p.alpha)), half(1.0h)), gid);
         }
-    }
-
-    kernel void live_dissolve(
-        texture2d<float, access::read>  prevTex [[texture(0)]],
-        texture2d<float, access::read>  currTex [[texture(1)]],
-        texture2d<float, access::write> outTex  [[texture(2)]],
-        constant DissolveParams&        p       [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (gid.x >= p.outWidth || gid.y >= p.outHeight) return;
-        float3 a = prevTex.read(gid).rgb;
-        float3 b = currTex.read(gid).rgb;
-        outTex.write(float4(mix(a, b, p.progress), 1.0f), gid);
     }
 
     // Interleaved Gradient Noise (high-frequency blue-like distribution, zero texture reads)

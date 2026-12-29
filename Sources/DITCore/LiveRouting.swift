@@ -26,7 +26,7 @@ public enum PocketPatch: String, Codable, Sendable, CaseIterable {
 
 /// Identifies a track target in the live mixer for plugins, routing, metering, and UI selection.
 public enum LiveTrackRef: Hashable, Codable, Sendable {
-    case builtIn(Int)      // 0 = 猛犸, 1 = Mic 2, 2 = iPhone, 3 = P4 机身
+    case builtIn(Int)      // 0 = Sony TX3/4, 1 = Pocket TX1/2, 2 = manual, 3 = P4 机身
     case music             // Background music deck
     case customAudio(UUID) // User-added extra audio input track
     case aux(UUID)         // Pro Tools-style Aux subgroup / send-return bus
@@ -180,7 +180,9 @@ public struct LiveAuxTrack: Identifiable, Codable, Equatable, Sendable {
 public struct LiveDesk: Codable, Equatable, Sendable {
     public var follow = true
     public var routeID = 0
-    public var fadeMS = 350
+    // A stored fadeMS in older presets is ignored when decoding.
+    public static let crossfadeMS = 500
+    public var fadeMS: Int { Self.crossfadeMS }
     public var pocket = PocketPatch.automatic
     public var monitor = ""
     public var phonesDB = -18.0
@@ -279,7 +281,7 @@ private extension Array {
 
 public struct LiveMix: Codable, Equatable, Sendable {
     // Logical order matches camera keys. The last strip is the Pocket ambience.
-    public static let labels = ["猛犸", "Mic 2", "iPhone", "P4 机身"]
+    public static let labels = ["TX3/4", "TX1/2", "手动麦", "P4 机身"]
     public var strips = [LiveStrip](repeating: LiveStrip(), count: 4)
     public var destination = ""
     public var master = -3.0
@@ -341,7 +343,7 @@ public struct LiveMix: Codable, Equatable, Sendable {
 
     public init() {
         controls = LiveDesk()
-        for i in 0..<3 { strips[i].mute = true }
+        for i in 1..<4 { strips[i].mute = true }
         strips[0].centerPair = true
         strips[1].centerPair = true
     }
@@ -444,7 +446,23 @@ public struct LiveMix: Codable, Equatable, Sendable {
     }
 }
 
+/// Camera indices, not device IDs. Keep the menu and keyboard on the same table.
+public struct LivePiP: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let primary: Int
+    public let inset: Int
+    public static let shots = [
+        LivePiP(id: "Z", primary: 0, inset: 1),
+        LivePiP(id: "X", primary: 1, inset: 0),
+        LivePiP(id: "C", primary: 0, inset: 2),
+        LivePiP(id: "B", primary: 1, inset: 2),
+        LivePiP(id: "N", primary: 2, inset: 0),
+        LivePiP(id: "M", primary: 2, inset: 1)
+    ]
+}
+
 public enum LiveKey: Equatable, Sendable {
+    case pictureInPicture(primary: Int, inset: Int)
     case cut(Int, follow: Bool)
     case layer(Int)
     case body
@@ -456,7 +474,9 @@ public enum LiveKey: Equatable, Sendable {
         case "k": self = .layer(1)
         case "l": self = .layer(2)
         case "0": self = .body
-        default: return nil
+        default:
+            guard let shot = LivePiP.shots.first(where: { $0.id == key.uppercased() }) else { return nil }
+            self = .pictureInPicture(primary: shot.primary, inset: shot.inset)
         }
     }
 }

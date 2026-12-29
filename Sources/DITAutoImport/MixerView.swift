@@ -177,7 +177,7 @@ struct MixerBank: View {
                 Button { selected = studio.addCustomAudioTrack() } label: {
                     Label("新增音频轨", systemImage: "plus.circle")
                 }
-                .help(studio.mixing ? "新增后请停止混音再选择输入设备" : "增加一条独立音频输入轨")
+                .help("增加一条独立音频输入轨，可在混音中接入新设备")
                 Button { selected = studio.addAuxTrack() } label: {
                     Label("新增 Aux", systemImage: "plus.circle")
                 }
@@ -734,13 +734,11 @@ struct MixerInspector: View {
             .font(.system(size: 11)).foregroundColor(LinenTheme.ink2).fixedSize(horizontal: false, vertical: true)
         Divider()
         HStack {
-            Toggle("AFV 声音跟随", isOn: $studio.mix.desk.follow)
+            Toggle("AFV 声音跟随", isOn: Binding(get: { studio.mix.desk.follow }, set: studio.setFollow))
             Spacer()
-            Stepper(value: $studio.mix.desk.fadeMS, in: 50...2000, step: 50) {
-                Text(verbatim: "\(studio.mix.desk.fadeMS) ms").monospacedDigit()
-            }.fixedSize()
+            Text("交叉叠化 0.5 秒").monospacedDigit().foregroundColor(LinenTheme.ink2)
         }.disabled(studio.locked)
-        Text("1–3 音画联动，4–6 仅画面，0 回机身。J / K / L 单击静音或叠加，双击耳机独听。")
+        Text("AFV 开启时，1 用 TX3/4，2 和 3 用 TX1/2。关闭后可自由混音。4–6 仅切画面，0 回机身。J / K / L 单击静音或叠加，双击耳机独听。")
             .font(.system(size: 11)).foregroundColor(LinenTheme.ink2).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
         if !studio.mix.isRemoved(.music) {
             Divider()
@@ -1061,7 +1059,7 @@ private struct TrackInspector: View {
         let strip = $studio.mix.strips[index]
         let channels = studio.mapped(index)
         VStack(alignment: .leading, spacing: 11) {
-            Text(["A6700 · 猛犸", "P4 · Mic 2", "iPhone 17 Pro Max", "P4 · 机身环境声"][index]).font(.system(size: 14, weight: .semibold))
+            Text(["A6700 · TX3 / TX4", "P4 · TX1 / TX2", "手动麦 · 默认不接 iPhone", "P4 · 机身环境声"][index]).font(.system(size: 14, weight: .semibold))
             Picker("来源", selection: Binding(get: { studio.mix.strips[index].uid }, set: { studio.setInput(index, $0) })) {
                 Text("关闭此输入").tag("")
                 ForEach(studio.audioDevices.filter { $0.inputs > 0 && $0.id != studio.mix.destination }) { d in
@@ -1070,13 +1068,13 @@ private struct TrackInspector: View {
                 if !strip.uid.wrappedValue.isEmpty && studio.inputCount(index) == 0 {
                     Text("设备离线").tag(strip.uid.wrappedValue)
                 }
-            }.disabled(patchLocked)
+            }.disabled(!studio.canBindInput(strip.uid.wrappedValue))
             if p4 && studio.mix.samePocket {
                 Picker("分配", selection: $studio.mix.desk.pocket) {
                     ForEach(PocketPatch.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
                 }.disabled(patchLocked)
-                Text(studio.sharedPocket ? "共用 USB 输入，无法单独提取机身与 Mic 2。仅在左右声道确实分开时选分配。" :
-                    "请逐个试音核对声道。自动按机身 1/2、Mic 2 3/4 分配，可手动对调。")
+                Text(studio.sharedPocket ? "共用 USB 输入，无法单独提取机身与 TX1/2。仅在左右声道确实分开时选分配。" :
+                    "请逐个试音核对声道。四声道自动按机身 CH1/2、TX1/2 走 CH3/4 分配，可手动对调。")
                     .font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
                     .foregroundColor(studio.sharedPocket ? LinenTheme.ochreText : LinenTheme.ink2)
             }
@@ -1097,7 +1095,7 @@ private struct TrackInspector: View {
             BusRoutingSection(studio: studio, outputBusID: strip.outputBusID, sends: strip.sends)
             Divider()
             PluginInsertsSection(studio: studio, ref: .builtIn(index))
-            if patchLocked { Text("停止混音并解除直播锁后可更改设备和声道分配。").font(.system(size: 11)).foregroundColor(LinenTheme.ink2).fixedSize(horizontal: false, vertical: true) }
+            if patchLocked { Text("混音中可接入新设备或替换离线输入。更换使用中的设备或声道分配前请先停止混音。").font(.system(size: 11)).foregroundColor(LinenTheme.ink2).fixedSize(horizontal: false, vertical: true) }
         }
     }
 }
@@ -1121,7 +1119,10 @@ private struct CustomAudioInspector: View {
                     ForEach(studio.audioDevices.filter { $0.inputs > 0 && $0.id != studio.mix.destination }) { d in
                         Text("\(d.name) · \(d.inputs) 声道").tag(d.id)
                     }
-                }.disabled(patchLocked)
+                    if !track.wrappedValue.uid.isEmpty && devCount == 0 {
+                        Text("设备离线").tag(track.wrappedValue.uid)
+                    }
+                }.disabled(!studio.canBindInput(track.wrappedValue.uid))
 
                 if devCount > 0 {
                     Picker("声道", selection: Binding(

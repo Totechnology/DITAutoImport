@@ -8,13 +8,16 @@ public struct LiveAudioDevice: Identifiable, Equatable, Sendable {
     public let inputs: Int
     public let outputs: Int
     public let isVirtual: Bool
+    // HAL can reuse the UID while replacing the underlying device between polls.
+    let objectID: AudioObjectID
 
-    package init(id: String, name: String, inputs: Int, outputs: Int, isVirtual: Bool) {
+    package init(id: String, name: String, inputs: Int, outputs: Int, isVirtual: Bool, objectID: AudioObjectID = 0) {
         self.id = id
         self.name = name
         self.inputs = inputs
         self.outputs = outputs
         self.isVirtual = isVirtual
+        self.objectID = objectID
     }
 
     public static func devices() -> [Self] {
@@ -56,7 +59,7 @@ public struct LiveAudioDevice: Identifiable, Equatable, Sendable {
                 || name.lowercased().contains("blackhole")
             return Self(
                 id: uid, name: name, inputs: count(kAudioDevicePropertyScopeInput),
-                outputs: count(kAudioDevicePropertyScopeOutput), isVirtual: loop
+                outputs: count(kAudioDevicePropertyScopeOutput), isVirtual: loop, objectID: object
             )
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
@@ -84,6 +87,8 @@ package final class LiveFIFO {
     private var read: Double = 0
     private var write = 0
     private var primed = false
+    // Do not consume a reconnect fade during the device's initial delay.
+    package private(set) var hasStarted = false
     private var lastDelay = 0
     private let capacity = 48_000
     package init(_ channels: Int) {
@@ -119,6 +124,7 @@ package final class LiveFIFO {
         if !primed {
             guard available >= goal else { return }
             primed = true
+            hasStarted = true
         }
         if available > goal + 2400 { read = Double(write - goal) }
         let offset = Double(write) - read - Double(goal)
@@ -138,7 +144,9 @@ package final class LiveFIFO {
 private final class AudioPort {
     var handle: AudioQueueRef?
     let fifo: LiveFIFO
-    var taps: [LiveFIFO] = []
+    var taps: [LiveTrackRef: LiveFIFO] = [:]
+    var lastInput = ProcessInfo.processInfo.systemUptime
+    var device: LiveAudioDevice?
     /// Optional output sync delay in milliseconds (only used on stream/program output, never headphone cue).
     var outputDelayMS: Int = 0
     private var outputScratch: [Float]
@@ -161,8 +169,8 @@ private final class AudioPort {
                 guard let self, self.handle == q else { return }
                 let ptr = buffer.pointee.mAudioData.assumingMemoryBound(to: Float.self)
                 let samples = UnsafeBufferPointer(start: ptr, count: Int(buffer.pointee.mAudioDataByteSize) / 4)
-                self.fifo.push(samples)
-                for tap in self.taps { tap.push(samples) }
+                self.lastInput = ProcessInfo.processInfo.systemUptime
+                for tap in self.taps.values { tap.push(samples) }
                 AudioQueueEnqueueBuffer(q, buffer, 0, nil)
             })
         } else {
@@ -201,6 +209,40 @@ private final class AudioPort {
     }
 }
 
+private struct LiveInputPatch: Equatable {
+    var routes = [String: [LiveTrackRef]]()
+    var devices = [LiveAudioDevice]()
+    var destination: LiveAudioDevice?
+    var warnings: [String] = []
+
+    init(_ mix: LiveMix, devices available: [LiveAudioDevice]) {
+        if !mix.destination.isEmpty {
+            destination = available.first { $0.id == mix.destination && $0.outputs >= 2 && $0.isVirtual }
+            if destination == nil { warnings.append("节目输出离线") }
+        }
+        func add(_ ref: LiveTrackRef, uid: String, name: String) {
+            guard !uid.isEmpty else { return }
+            guard uid != mix.destination, let device = available.first(where: { $0.id == uid && (1...32).contains($0.inputs) }) else {
+                warnings.append("\(name) 无输入")
+                return
+            }
+            if let refs = routes[uid] {
+                if case .builtIn = ref, !(ref == .builtIn(3) && refs.contains(.builtIn(1))) {
+                    warnings.append("\(name) 输入重复")
+                    return
+                }
+            } else { devices.append(device) }
+            routes[uid, default: []].append(ref)
+        }
+        for (i, strip) in mix.strips.enumerated() where !mix.isRemoved(.builtIn(i)) {
+            add(.builtIn(i), uid: strip.uid, name: LiveMix.labels[i])
+        }
+        for track in mix.customTracks {
+            add(.customAudio(track.id), uid: track.uid, name: track.name)
+        }
+    }
+}
+
 public final class LiveAudioMixer: @unchecked Sendable {
     public var onMeters: ((LiveMeters) -> Void)?
     public var onMix: (([Float], Double) -> Void)?
@@ -210,6 +252,14 @@ public final class LiveAudioMixer: @unchecked Sendable {
     public let plugins = LivePluginRack()
 
     private let queue = DispatchQueue(label: "dit.live.mix", qos: .userInteractive)
+    private let connector = DispatchQueue(label: "dit.live.connect", qos: .userInitiated)
+    private var patchGeneration = 0
+    private var connecting = false
+    private var pendingDevices: [LiveAudioDevice]?
+    private var lastPatch: LiveInputPatch?
+    private var lastReportedInputs = Set<Int>()
+    private var patchMessage = ""
+    private let simulateInput: ((LiveAudioDevice) -> Void)?
     private var ports = [String: AudioPort]()
     private var inputs = [Int: LiveFIFO]()
     private var customInputs = [UUID: LiveFIFO]()
@@ -225,7 +275,12 @@ public final class LiveAudioMixer: @unchecked Sendable {
     private var customBlockScratch: [UUID: [Float]] = [:]
     private var customChannelScratch: [UUID: Int] = [:]
     private var musicScratch = [Float](repeating: 0, count: 960)
-    public init() {}
+    public init() { simulateInput = nil }
+
+    /// Exercise the actual patch, render clock and callbacks without touching a microphone.
+    package init(simulateInput: @escaping (LiveAudioDevice) -> Void) {
+        self.simulateInput = simulateInput
+    }
 
     public func start(_ mix: LiveMix, devices: [LiveAudioDevice]) {
         plugins.sync(with: mix)
@@ -233,88 +288,149 @@ public final class LiveAudioMixer: @unchecked Sendable {
             shutdown()
             settings = mix
             dsp = LiveDSP()
-            var messages: [String] = []
-
-            // Open physical inputs for built-in 4 camera/mic strips
-            for (i, s) in mix.strips.enumerated() where !s.uid.isEmpty && !mix.isRemoved(.builtIn(i)) {
-                guard let d = devices.first(where: { $0.id == s.uid }), d.inputs > 0, d.inputs <= 32,
-                      d.id != mix.destination else {
-                    messages.append("\(LiveMix.labels[i]) 无输入")
-                    continue
-                }
-                if let existing = ports[s.uid] {
-                    guard i == 3, mix.samePocket, inputs[1] != nil else {
-                        messages.append("\(LiveMix.labels[i]) 输入重复")
-                        continue
-                    }
-                    // Two independent delays from one physical Pocket callback.
-                    let tap = LiveFIFO(d.inputs)
-                    existing.taps.append(tap)
-                    inputs[i] = tap
-                    continue
-                }
-                let port = AudioPort(channels: d.inputs)
-                do {
-                    try port.open(uid: d.id, input: true, queue: queue)
-                    ports[d.id] = port
-                    inputs[i] = port.fifo
-                } catch {
-                    port.close()
-                    messages.append("\(d.name) 输入失败 \((error as NSError).code)")
-                }
-            }
-
-            // Open physical inputs (or attach taps on multi-channel interfaces) for custom audio tracks
-            for track in mix.customTracks where !track.uid.isEmpty {
-                guard let d = devices.first(where: { $0.id == track.uid }), d.inputs > 0, d.inputs <= 32,
-                      d.id != mix.destination else {
-                    messages.append("\(track.name) 无输入")
-                    continue
-                }
-                if let existing = ports[track.uid] {
-                    let tap = LiveFIFO(d.inputs)
-                    existing.taps.append(tap)
-                    customInputs[track.id] = tap
-                    continue
-                }
-                let port = AudioPort(channels: d.inputs)
-                do {
-                    try port.open(uid: d.id, input: true, queue: queue)
-                    ports[d.id] = port
-                    customInputs[track.id] = port.fifo
-                } catch {
-                    port.close()
-                    messages.append("\(track.name) 输入失败 \((error as NSError).code)")
-                }
-            }
-
+            let patch = LiveInputPatch(mix, devices: devices)
+            let opened = openPorts(patch.devices, destination: patch.destination)
+            install(patch, opened: opened)
             let hasMusic = !mix.isRemoved(.music) && (music.status.ready || music.status.loading || !music.status.playlist.isEmpty)
             guard !inputs.isEmpty || !customInputs.isEmpty || hasMusic else {
-                onState?(false, messages.isEmpty ? "请先选择输入设备或导入音乐" : messages.joined(separator: " · "), [])
+                let message = (patch.warnings + opened.errors).joined(separator: " · ")
+                shutdown()
+                onState?(false, message.isEmpty ? "请先选择输入设备或导入音乐" : message, [])
                 return
             }
-            if !mix.destination.isEmpty {
-                let port = AudioPort(channels: 2)
-                do {
-                    guard let d = devices.first(where: { $0.id == mix.destination && $0.outputs >= 2 && $0.isVirtual }) else {
-                        throw CocoaError(.fileNoSuchFile)
-                    }
-                    try port.open(uid: d.id, input: false, queue: queue)
-                    port.outputDelayMS = mix.desk.streamSyncMS
-                    destination = port
-                    messages.append("已送至 \(d.name)")
-                } catch {
-                    port.close()
-                    messages.append("节目输出失败 \((error as NSError).code)，仅本地混音")
-                }
-            } else { messages.append("仅本地混音与录制") }
             connectMonitor(devices)
             let clock = DispatchSource.makeTimerSource(queue: queue)
             clock.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(1))
             clock.setEventHandler { [weak self] in self?.render() }
             timer = clock
             clock.resume()
-            onState?(true, messages.joined(separator: " · "), Set(inputs.keys))
+            reportPatch(patch, errors: opened.errors)
+        }
+    }
+
+    private struct Opened {
+        var inputs = [String: AudioPort]()
+        var output: AudioPort?
+        var errors: [String] = []
+        func close() {
+            inputs.values.forEach { $0.close() }
+            output?.close()
+        }
+    }
+
+    private func openPorts(_ devices: [LiveAudioDevice], destination: LiveAudioDevice?) -> Opened {
+        var opened = Opened()
+        for device in devices {
+            let port = AudioPort(channels: device.inputs)
+            port.device = device
+            do {
+                if let simulateInput { simulateInput(device) }
+                else { try port.open(uid: device.id, input: true, queue: queue) }
+                opened.inputs[device.id] = port
+            } catch {
+                // The queue owns all callback state once AudioQueueStart returns.
+                queue.async { port.close() }
+                opened.errors.append("\(device.name) 输入失败 \((error as NSError).code)")
+            }
+        }
+        if let device = destination {
+            let port = AudioPort(channels: 2)
+            port.device = device
+            do {
+                try port.open(uid: device.id, input: false, queue: queue)
+                opened.output = port
+            } catch {
+                queue.async { port.close() }
+                opened.errors.append("节目输出失败 \((error as NSError).code)")
+            }
+        }
+        return opened
+    }
+
+    private func install(_ patch: LiveInputPatch, opened: Opened) {
+        lastPatch = patch
+        ports.merge(opened.inputs) { _, new in new }
+        if let output = opened.output {
+            output.outputDelayMS = settings.desk.streamSyncMS
+            destination = output
+        }
+        // Keep each existing track's clock and delay, even when adding a tap
+        // to a shared Pocket / multichannel interface.
+        inputs.removeAll(keepingCapacity: true)
+        customInputs.removeAll(keepingCapacity: true)
+        for (uid, port) in ports {
+            let refs = patch.routes[uid] ?? []
+            port.taps = port.taps.filter { refs.contains($0.key) }
+            for ref in refs {
+                let fifo = port.taps[ref] ?? (port.taps.isEmpty ? port.fifo : LiveFIFO(port.fifo.channels))
+                port.taps[ref] = fifo
+                switch ref {
+                case .builtIn(let i): inputs[i] = fifo
+                case .customAudio(let id): customInputs[id] = fifo
+                default: break
+                }
+            }
+        }
+        customBlockScratch = customBlockScratch.filter { customInputs[$0.key] != nil }
+    }
+
+    private func reportPatch(_ patch: LiveInputPatch, errors: [String]) {
+        var messages = patch.warnings + errors
+        if let name = destination?.device?.name { messages.append("已送至 \(name)") }
+        else { messages.append("仅本地混音与录制") }
+        patchMessage = messages.joined(separator: " · ")
+        lastReportedInputs = readyInputs
+        onState?(true, patchMessage, lastReportedInputs)
+    }
+
+    private var readyInputs: Set<Int> {
+        Set(inputs.compactMap { i, fifo in (fifo.hasStarted || simulateInput != nil) ? i : nil })
+    }
+
+    /// Called on device changes and by the watchdog. Open only missing ports,
+    /// off the 10 ms render queue. An empty input set still clocks the existing
+    /// output and recorder, so the last mic can return without restarting.
+    public func reconnect(devices: [LiveAudioDevice]) {
+        queue.async { [self] in reconcile(devices) }
+    }
+
+    private func reconcile(_ devices: [LiveAudioDevice]) {
+        guard timer != nil else { return }
+        if connecting { pendingDevices = devices; return }
+        let patch = LiveInputPatch(settings, devices: devices)
+        let now = ProcessInfo.processInfo.systemUptime
+        for (uid, port) in ports where !patch.devices.contains(where: { $0 == port.device })
+            || (simulateInput == nil && now - port.lastInput > 3) {
+            ports.removeValue(forKey: uid)?.close()
+        }
+        if destination?.device != patch.destination {
+            destination?.close()
+            destination = nil
+        }
+        let missing = patch.devices.filter { ports[$0.id] == nil }
+        let output = destination == nil ? patch.destination : nil
+        let opening = !missing.isEmpty || output != nil
+        guard opening || patch != lastPatch else { return }
+        install(patch, opened: Opened())
+        if !opening || readyInputs != lastReportedInputs { reportPatch(patch, errors: []) }
+        guard opening else { return }
+        connecting = true
+        let generation = patchGeneration
+        connector.async { [self] in
+            let opened = openPorts(missing, destination: output)
+            queue.async { [self] in
+                guard generation == patchGeneration, timer != nil else { opened.close(); return }
+                connecting = false
+                let current = pendingDevices ?? devices
+                pendingDevices = nil
+                guard LiveInputPatch(settings, devices: current) == patch else {
+                    opened.close()
+                    reconcile(current)
+                    return
+                }
+                install(patch, opened: opened)
+                reportPatch(patch, errors: opened.errors)
+            }
         }
     }
 
@@ -363,7 +479,7 @@ public final class LiveAudioMixer: @unchecked Sendable {
     }
 
     public func stop() {
-        music.pause()
+        music.pause(immediate: true)
         queue.async { [self] in
             shutdown()
             onMonitor?(false, "监听关闭")
@@ -372,6 +488,11 @@ public final class LiveAudioMixer: @unchecked Sendable {
     }
 
     private func shutdown() {
+        patchGeneration &+= 1
+        pendingDevices = nil
+        connecting = false
+        lastPatch = nil
+        lastReportedInputs.removeAll()
         timer?.cancel()
         timer = nil
         meterWindow = LiveMeterWindow()
@@ -387,22 +508,28 @@ public final class LiveAudioMixer: @unchecked Sendable {
     }
 
     private func render() {
+        var newlyReady = false
         for i in 0..<4 {
             if let fifo = inputs[i] {
-                channelCountsScratch[i] = fifo.channels
                 fifo.pull(into: &blockScratch[i], frames: 480, delay: settings.strips[i].delay)
+                channelCountsScratch[i] = fifo.hasStarted ? fifo.channels : 0
+                if fifo.hasStarted && !lastReportedInputs.contains(i) {
+                    lastReportedInputs.insert(i)
+                    newlyReady = true
+                }
             } else {
                 channelCountsScratch[i] = 0
                 if !blockScratch[i].isEmpty { blockScratch[i].removeAll(keepingCapacity: true) }
             }
         }
+        if newlyReady { onState?(true, patchMessage, lastReportedInputs) }
         customChannelScratch.removeAll(keepingCapacity: true)
         for track in settings.customTracks {
             if let fifo = customInputs[track.id] {
                 var buf = customBlockScratch.removeValue(forKey: track.id) ?? []
                 fifo.pull(into: &buf, frames: 480, delay: track.delay)
                 customBlockScratch[track.id] = buf
-                customChannelScratch[track.id] = fifo.channels
+                customChannelScratch[track.id] = fifo.hasStarted ? fifo.channels : 0
             }
         }
         let hasMusic = !settings.isRemoved(.music) && music.pull(into: &musicScratch, frames: 480)

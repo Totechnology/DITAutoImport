@@ -213,19 +213,11 @@ public final class LiveProgramEngine: @unchecked Sendable {
     private var recording = false
     private weak var recorder: LiveRecorder?
 
-    // Dissolve transition state
-    private var dissolveStartTime: Double = 0
-    private var dissolveDuration: Double = 0.30
-    private var dissolvePending = false
-    private var prevProgramTex: MTLTexture?
-
-    // Reusable GPU render targets (distinct ping-pong A/B + dedicated dissolve output so prev/curr/out never alias!)
+    // Alternate render targets for each orientation while GPU work is in flight.
     private var landscapeTargetA: MTLTexture?
     private var landscapeTargetB: MTLTexture?
-    private var landscapeDissolveTex: MTLTexture?
     private var portraitTargetA: MTLTexture?
     private var portraitTargetB: MTLTexture?
-    private var portraitDissolveTex: MTLTexture?
     private var portraitDirectScratchH: MTLTexture?
     private var portraitDirectTex: MTLTexture?
     private var useBufferB = false
@@ -351,14 +343,6 @@ public final class LiveProgramEngine: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    public func triggerDissolve(duration: Double = 0.30) {
-        stateLock.lock()
-        dissolvePending = true
-        dissolveDuration = max(0.05, duration)
-        dissolveStartTime = ProcessInfo.processInfo.systemUptime
-        stateLock.unlock()
-    }
-
     public func clearSlot(_ index: Int) {
         guard rings.indices.contains(index) else { return }
         rings[index].clear()
@@ -382,10 +366,8 @@ public final class LiveProgramEngine: @unchecked Sendable {
 
     private func resetProgramLocked() {
         hadFirstProgram = false
-        dissolvePending = false
         latestProgramBuffer = nil
         latestPortraitBuffer = nil
-        queue.async { [weak self] in self?.prevProgramTex = nil }
     }
 
     // MARK: - 30.000fps Absolute Clock Control
@@ -443,7 +425,6 @@ public final class LiveProgramEngine: @unchecked Sendable {
             frames: frames,
             scene: scene,
             alsoPortrait: alsoPortrait,
-            dissolveProgress: 1.0,
             presentToLayers: presentToLayers,
             includeMonitors: presentToLayers,
             includeCleanCameras: presentToLayers,
@@ -519,23 +500,7 @@ public final class LiveProgramEngine: @unchecked Sendable {
         let wantScopes = wantsScopes || assist != .none
         let curAssist = assist
         let curRec = recording ? recorder : nil
-        let isDissolving = dissolvePending
-        let dStart = dissolveStartTime
-        let dDur = dissolveDuration
         stateLock.unlock()
-
-        var progress: Float = 1.0
-        if isDissolving {
-            let p = Float((now - dStart) / dDur)
-            if p >= 1.0 {
-                stateLock.lock()
-                dissolvePending = false
-                stateLock.unlock()
-                progress = 1.0
-            } else {
-                progress = max(0, p)
-            }
-        }
 
         let needScopesNow = wantScopes && !scopeBusy && (now - lastScopeRead >= 0.165)
         if needScopesNow {
@@ -559,7 +524,6 @@ public final class LiveProgramEngine: @unchecked Sendable {
             frames: selectedFrames,
             scene: cfgScene,
             alsoPortrait: alsoPortrait,
-            dissolveProgress: progress,
             presentToLayers: true,
             includeMonitors: drawMonitors,
             includeCleanCameras: !cleanCams.isEmpty,
@@ -588,11 +552,13 @@ public final class LiveProgramEngine: @unchecked Sendable {
         let capturedRecorder = curRec
         let capturedTime = now
 
-        cmd.addCompletedHandler { [weak self] finishedCmd in
+        // A stopped engine may be released before the last GPU work finishes.
+        // Balance the semaphore even when there is no longer a presenter.
+        cmd.addCompletedHandler { [weak self, inFlight] finishedCmd in
             _ = capturedRecordCVTex
             _ = capturedKeepAlive
+            inFlight.signal()
             guard let self else { return }
-            self.inFlight.signal()
 
             guard finishedCmd.status == .completed,
                   self.stateLock.withLock({ self.presentationGeneration == generation }) else {
@@ -718,7 +684,6 @@ public final class LiveProgramEngine: @unchecked Sendable {
         frames: [Int: LiveGPUFrame],
         scene: LiveScene,
         alsoPortrait: Bool,
-        dissolveProgress: Float,
         presentToLayers: Bool,
         includeMonitors: Bool,
         includeCleanCameras: Bool,
@@ -733,16 +698,10 @@ public final class LiveProgramEngine: @unchecked Sendable {
             commandBuffer: commandBuffer,
             frames: frames,
             scene: scene,
-            useB: useBufferB,
-            dissolveProgress: dissolveProgress
+            useB: useBufferB
         )
         out.program = primaryResult.texture
         out.direct4KPortrait = primaryResult.direct4KPortrait
-
-        if dissolveProgress >= 1.0, let tex = primaryResult.texture {
-            prevProgramTex = tex
-            useBufferB.toggle()
-        }
 
         // 2. Compose simultaneous 9:16 portrait program ONLY when portrait window is open alongside landscape program
         if alsoPortrait {
@@ -752,14 +711,15 @@ public final class LiveProgramEngine: @unchecked Sendable {
                 commandBuffer: commandBuffer,
                 frames: frames,
                 scene: alt,
-                useB: !useBufferB,
-                dissolveProgress: 1.0
+                useB: useBufferB
             )
             out.portrait = portRes.texture
             out.direct4KPortrait = out.direct4KPortrait || portRes.direct4KPortrait
         } else if scene.vertical {
             out.portrait = out.program
         }
+
+        useBufferB.toggle()
 
         // 3. Render 8-bit TPDF-dithered zero-copy IOSurfaces and bind to visible CALayers
         if presentToLayers {
@@ -915,16 +875,15 @@ public final class LiveProgramEngine: @unchecked Sendable {
         commandBuffer: MTLCommandBuffer,
         frames: [Int: LiveGPUFrame],
         scene: LiveScene,
-        useB: Bool,
-        dissolveProgress: Float
+        useB: Bool
     ) -> (texture: MTLTexture?, direct4KPortrait: Bool) {
         let targets = scene.tiles(frames.keys.sorted())
         guard !targets.isEmpty else { return (nil, false) }
         let geo = scene.geometry
         let w = geo.pixelWidth, h = geo.pixelHeight
 
-        // Fast path: single full-frame 1080p camera matching exact geometry with no dissolve -> zero extra composite copy!
-        if targets.count == 1, dissolveProgress >= 1.0,
+        // Fast path: single full-frame 1080p camera matching exact geometry can use its texture directly.
+        if targets.count == 1,
            let frame = frames[targets[0].0],
            frame.cleanTexture.width == w, frame.cleanTexture.height == h {
             return (frame.cleanTexture, false)
@@ -976,7 +935,7 @@ public final class LiveProgramEngine: @unchecked Sendable {
             }
         }
 
-        if usedDirect4KPortrait, let directPrimaryTex, targets.count == 1, dissolveProgress >= 1.0 {
+        if usedDirect4KPortrait, let directPrimaryTex, targets.count == 1 {
             return (directPrimaryTex, true)
         }
 
@@ -1018,34 +977,7 @@ public final class LiveProgramEngine: @unchecked Sendable {
             )
         }
 
-        // Dedicated dissolve output texture guarantees prev, current, and output never alias!
-        if dissolveProgress < 1.0, let prev = prevProgramTex, prev.width == w, prev.height == h,
-           let dissolveOut = ensureDissolveTarget(vertical: scene.vertical, width: w, height: h) {
-            pipeline.encodeDissolve(
-                commandBuffer: commandBuffer,
-                previous: prev,
-                current: target,
-                output: dissolveOut,
-                progress: dissolveProgress
-            )
-            return (dissolveOut, usedDirect4KPortrait)
-        }
-
         return (target, usedDirect4KPortrait)
-    }
-
-    private func ensureDissolveTarget(vertical: Bool, width: Int, height: Int) -> MTLTexture? {
-        if vertical {
-            if portraitDissolveTex == nil || portraitDissolveTex!.width != width || portraitDissolveTex!.height != height {
-                portraitDissolveTex = pipeline.makeRenderTexture(width: width, height: height, pixelFormat: .rgba16Float)
-            }
-            return portraitDissolveTex
-        } else {
-            if landscapeDissolveTex == nil || landscapeDissolveTex!.width != width || landscapeDissolveTex!.height != height {
-                landscapeDissolveTex = pipeline.makeRenderTexture(width: width, height: height, pixelFormat: .rgba16Float)
-            }
-            return landscapeDissolveTex
-        }
     }
 
     private func ensureProgramTarget(vertical: Bool, useB: Bool, width: Int, height: Int) -> MTLTexture? {
