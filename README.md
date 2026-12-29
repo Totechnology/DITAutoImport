@@ -2,13 +2,13 @@
 
 <img src="Resources/Assets/app_icon.png" width="112" height="112" alt="DITAutoImport Icon" />
 
-# DIT Auto Import (DITAutoImport) `v3.6.0`
+# DIT Auto Import (DITAutoImport) `v3.6.1`
 
 **macOS 原生多盘极速安全导卡 · Apple 实况照片合成 · ProRes & 全厂商 Log 色彩还原 · 12 款胶片 LUT 调色 · 4K 超采 1080p30 多机位直播导播台**
 
 *Zero-risk multi-destination camera card offload, DJI 3.04s Live Photo maker, ProRes / CST transcoder, 12-film-LUT 120fps studio, and 4K-to-1080p30 zero-copy Metal multicam live switcher & virtual audio mixer for macOS.*
 
-[![Release v3.6.0](https://img.shields.io/badge/Release-v3.6.0-E2551D?style=flat-square)](../../releases)
+[![Release v3.6.0](https://img.shields.io/badge/Release-v3.6.1-E2551D?style=flat-square)](../../releases)
 [![macOS 13+](https://img.shields.io/badge/macOS-13.0%2B-1C1C1E?style=flat-square&logo=apple)](https://www.apple.com/macos/)
 [![Universal Binary](https://img.shields.io/badge/Arch-Universal%20(Apple%20Silicon%20%2B%20Intel)-0D9488?style=flat-square)](#安装使用-installation)
 [![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-F05138?style=flat-square&logo=swift)](https://swift.org)
@@ -22,7 +22,7 @@
 
 外出与片场拍摄把相机卡插上 Mac 时，摄影师与 DIT 最常遇到五大痛点：**误删原片、单盘拷卡慢且怕坏盘、文件夹命名混乱、大疆 Pocket 3 秒实况导进 iPhone 不会动、USB 连相机监看 S-Log3/C-Log3 灰片发灰看不准曝光色彩**。
 
-**DITAutoImport `v3.6.0`** 采用纯原生 Swift / AppKit + SwiftUI 与 Metal GPU 打造（**纯暖瓷白 `#F8F8F5` + 釉面陶瓷质感按键**工业美学，零卡顿 120Hz 交互），在一套轻量原生应用内集齐 **「导卡 · 还原 · LUT · 直播 · 设置归档中心」**：
+**DITAutoImport `v3.6.1`** 采用纯原生 Swift / AppKit + SwiftUI 与 Metal GPU 打造（**纯暖瓷白 `#F8F8F5` + 釉面陶瓷质感按键**工业美学，零卡顿 120Hz 交互），在一套轻量原生应用内集齐 **「导卡 · 还原 · LUT · 直播 · 设置归档中心」**：
 
 - **源卡 100% 只读 + 多盘同步双拷**：绝不修改或删除源存储卡任何字节；支持单次读卡并发写入多块硬盘（`A + B + C…`），常用多盘路径一键存为预设。
 - **全文件多线程极速流式拷贝 + 每满 `3 GB` 轻量抽样校验**：多线程并发流式写入（实测 `1,200` 文件仅 `0.55s`、`2,100+ 文件/秒`），源端读取时零额外 I/O 同步计算采样摘要，每满 `3 GB` 自动执行首/中/尾轻量分片校验，遇到坏块自动重拷修复（支持 `MD5` / `SHA-256`）。
@@ -31,6 +31,12 @@
 - **技术色彩还原（CST）与创意胶片 LUT 双体系**：支持导卡同步直出平级 `-709-` 目录、22 种厂商 Log 空间互转（含 `Apple ProRes` 全系列与 `RED Log3G10` / `ARRI LogC4` / `ACEScct`），以及内置 **12 款富士 / 柯达 / 拍立得 33³ 胶片 LUT** 的 120fps 左右滑动卷帘调色台。
 - **离线色彩处理（`v2.2` 重写）**：Log → 显示渲染改为 **相机线性 → `AP1` → `ACES` 参考色域压缩 (`RGC`) → `Rec.2020` → `AgX` base → 输出 OETF**，超色域颜色被"压缩"而不是"裁掉"，高光自然向白去饱和；同时修正 `DJI D-Log` 偏移常数（原来整体暗约 `2.5` 档）并换用 Pocket 3 实测拟合的 `D-Log M` 曲线与原生色域。
 - **4K→1080p30 零拷贝 Metal 多机位直播与专属虚拟声卡**：支持三路相机（可扩四路）4K 输入实时 GPU 融合超采至 1080p 4:4:4（Catmull-Rom / Mitchell / Lanczos-3 / Box 可选 + 33³ 四面体 3D LUT + ±0.5 LSB 抖动）、4K 竖屏直裁超采（1215×2160→1080×1920）、固定 30.000fps 节目时钟，以及与监看共享 `IOSurface` 的纯净输出窗口；内置专属 macOS 虚拟声卡驱动 **「DIT 的声音采集」**（48 kHz 立体声）、0–300 ms 推流音画同步延迟、可增删音频轨和 Aux 的窄条调音台、True Peak 真峰值电平表和爆音提示、第三方 AU 插件（Inserts A–D）、引用式背景音乐歌单、独立耳机独听（Cue）与零拷贝 H.264 MOV 录制。详细接线见 [直播接线与检查](docs/LiveStudio.md)。
+
+## v3.6.1 安卓无线导播遥控器
+
+- **局域网遥控开关（菜单栏默认关闭）**：打开 DIT 后点右上角菜单栏图标 → 勾选「开启局域网遥控（仅限同一 Wi-Fi）」，即可看到局域网地址与 6 位 PIN。不开启时与旧版完全一致，不监听任何端口。
+- **Android 专用导播台**：下载 [DIT-Remote.apk](https://github.com/Totechnology/DITAutoImport/releases/download/v3.6.1/DIT-Remote.apk)（Android 8.0+）装到闲置手机，同一 Wi-Fi 下输入 PIN 即可遥控切机 `1–3`、纯画面 `4–6`、画中画 `Z–M`、AFV、静音/推子、节目窗口和录制，实时回显 Tally 并带切机震动。安卓工程源码见 [`android-remote/`](android-remote/)，详细说明见 [直播文档](docs/LiveStudio.md#局域网遥控与-android-导播台可选默认关闭)。
+- **安全提醒**：`47832` 端口仅限同一局域网使用，请勿通过 frp 或路由器映射到公网。
 
 ## v3.6.0 直播更新
 

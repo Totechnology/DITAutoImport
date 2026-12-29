@@ -16,6 +16,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     private let menu = NSMenu()
     var snapshotProvider: (() -> ActiveStatusSnapshot)?
     var onOpenMainWindow: (() -> Void)?
+    var remoteMenuBuilder: ((NSMenu) -> Void)?
 
     override init() {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -125,6 +126,11 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(NSMenuItem.separator())
+
+        if let remoteMenuBuilder {
+            remoteMenuBuilder(menu)
+            menu.addItem(NSMenuItem.separator())
+        }
 
         let loginItem = NSMenuItem(title: "开机自启", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
         loginItem.target = self

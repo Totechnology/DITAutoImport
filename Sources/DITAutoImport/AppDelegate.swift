@@ -377,6 +377,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
             self?.showMainWindow()
         }
 
+        LiveRemoteControlServer.shared.attach(studio: state.studio)
+        statusMenu.remoteMenuBuilder = { menu in
+            LiveRemoteControlServer.shared.populateMenu(menu)
+        }
+
         showMainWindow()
     }
 
