@@ -77,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         let root = NSMenuItem()
         appMenu.addItem(root)
         root.submenu = NSMenu()
-        root.submenu?.addItem(withTitle:"退出 DITAutoImport",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        root.submenu?.addItem(withTitle:"退出 DIT",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         NSApp.mainMenu = appMenu
         Notifier.requestPermissionIfPossible()
 
@@ -93,19 +93,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if sender === mainWindow {
-            if appState?.studio.locked == true { NSSound.beep(); return false }
-            appState?.onStopLivePreview?()
-        }
         sender.orderOut(nil)
         return false
-    }
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let studio = appState?.studio, studio.recording || studio.finishing else { return .terminateNow }
-        studio.onFinished = { sender.reply(toApplicationShouldTerminate:true) }
-        if studio.recording { studio.stopRecord() }
-        return .terminateLater
     }
 
     @MainActor
@@ -338,15 +327,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
             self?.cancelVideoDyeBatch()
         }
 
-        state.onRefreshLiveCameras = { [weak state] in state?.studio.refresh() }
-        state.onStopLivePreview = { [weak state] in state?.studio.stopAll() }
-        state.studio.onSummary = { [weak state] sources, status, geometry, output in
-            state?.liveCameraSources = sources
-            state?.liveCameraStatus = status
-            state?.liveVideoGeometry = geometry
-            state?.isLiveOutputWindowOpen = output
-        }
-
         self.appState = state
 
         let hosting = NSHostingController(rootView: MainWindowView(state: state))
@@ -356,7 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
             backing: .buffered,
             defer: false
         )
-        window.title = "DIT Auto Import"
+        window.title = "DIT"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = false
@@ -375,11 +355,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @unc
         }
         statusMenu.onOpenMainWindow = { [weak self] in
             self?.showMainWindow()
-        }
-
-        LiveRemoteControlServer.shared.attach(studio: state.studio)
-        statusMenu.remoteMenuBuilder = { menu in
-            LiveRemoteControlServer.shared.populateMenu(menu)
         }
 
         showMainWindow()

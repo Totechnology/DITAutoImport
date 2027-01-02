@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT_DIR/Resources/Info.plist")"
-VOL_NAME="DIT Auto Import"
+VOL_NAME="DIT"
 DMG_NAME="DITAutoImport-v${VERSION}-Universal.dmg"
 RW_DMG="$ROOT_DIR/build/DITAutoImport-rw.dmg"
 FINAL_DMG="$ROOT_DIR/build/$DMG_NAME"
@@ -19,7 +19,6 @@ APP_PATH="$ROOT_DIR/build/DITAutoImport.app"
 echo "Verifying Universal binary architectures..."
 lipo -info "$APP_PATH/Contents/MacOS/DITAutoImport"
 lipo -info "$APP_PATH/Contents/Resources/Bin/HandBrakeCLI"
-lipo -info "$APP_PATH/Contents/Resources/AudioDriver/DITAudioCapture.driver/Contents/MacOS/DITAudioCapture"
 
 # 2. Prepare staging directory
 rm -rf "$STAGING" "$RW_DMG" "$FINAL_DMG" "$SHA_FILE"
@@ -27,37 +26,6 @@ mkdir -p "$STAGING/.background"
 
 cp -R "$APP_PATH" "$STAGING/DITAutoImport.app"
 ln -s /Applications "$STAGING/Applications"
-mkdir -p "$STAGING/声音驱动 (DIT 的声音采集)"
-cp -R "$APP_PATH/Contents/Resources/AudioDriver/DITAudioCapture.driver" "$STAGING/声音驱动 (DIT 的声音采集)/DITAudioCapture.driver"
-cat > "$STAGING/声音驱动 (DIT 的声音采集)/安装 DIT 的声音采集.command" << 'INSTEOF'
-#!/bin/bash
-set -euo pipefail
-DIR="$(cd "$(dirname "$0")" && pwd)"
-SRC="$DIR/DITAudioCapture.driver"
-DST="/Library/Audio/Plug-Ins/HAL/DITAudioCapture.driver"
-echo "正在安装「DIT 的声音采集」48kHz 虚拟音频驱动（全机声音将短暂中断约 2 秒）..."
-sudo rm -rf "$DST"
-sudo cp -R "$SRC" "$DST"
-sudo chown -R root:wheel "$DST"
-sudo chmod -R a+rX "$DST"
-sudo xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
-sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod 2>/dev/null || sudo killall coreaudiod 2>/dev/null || true
-sleep 2
-echo "✅ 安装完成！请在抖音直播伴侣麦克风列表中选择「DIT 的声音采集」。"
-read -n 1 -s -r -p "按任意键关闭窗口..."
-INSTEOF
-cat > "$STAGING/声音驱动 (DIT 的声音采集)/卸载 DIT 的声音采集.command" << 'UNINSTEOF'
-#!/bin/bash
-set -euo pipefail
-DST="/Library/Audio/Plug-Ins/HAL/DITAudioCapture.driver"
-echo "正在卸载「DIT 的声音采集」驱动..."
-sudo rm -rf "$DST"
-sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod 2>/dev/null || sudo killall coreaudiod 2>/dev/null || true
-echo "✅ 卸载完成。"
-read -n 1 -s -r -p "按任意键关闭窗口..."
-UNINSTEOF
-chmod +x "$STAGING/声音驱动 (DIT 的声音采集)/安装 DIT 的声音采集.command" "$STAGING/声音驱动 (DIT 的声音采集)/卸载 DIT 的声音采集.command"
-
 if [[ -f "$APP_PATH/Contents/Resources/AppIcon.icns" ]]; then
     cp "$APP_PATH/Contents/Resources/AppIcon.icns" "$STAGING/.VolumeIcon.icns"
 fi
@@ -65,7 +33,7 @@ fi
 swift "$ROOT_DIR/scripts/make_dmg_background.swift" "$STAGING/.background/background.png" "$VERSION"
 
 cat > "$STAGING/首次安装必读 (README).txt" << EOF
-DIT Auto Import v${VERSION} 安装说明
+DIT v${VERSION} 安装说明
 ====================================
 
 1. 安装方法
@@ -123,7 +91,7 @@ if pgrep -x Finder >/dev/null 2>&1; then
     osascript -e '
         with timeout of 8 seconds
             tell application "Finder"
-                tell disk "DIT Auto Import"
+                tell disk "DIT"
                     open
                     set current view of container window to icon view
                     set toolbar visible of container window to false

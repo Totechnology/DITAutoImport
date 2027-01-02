@@ -141,7 +141,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
         let previewDestURL = URL(fileURLWithPath: "/Volumes/Archive_SSD/2026_Import", isDirectory: true)
 
         if target.lowercased().hasSuffix(".png") {
-            let state = AppState()
+            let state = AppState(loadUserState: false)
             state.isSnapshotPreview = true
             state.destURL = previewDestURL
             state.noteText = "阳朔"
@@ -152,7 +152,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderSnapshot(state, to: target) { ok = false }
         } else {
             // 1. Disconnected Product Carousel + Top Centered Brand Header + Calligraphic Title
-            let s1 = AppState()
+            let s1 = AppState(loadUserState: false)
             s1.isSnapshotPreview = true
             s1.destURL = previewDestURL
             s1.activeTab = .ditImport
@@ -161,7 +161,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderSnapshot(s1, to: "\(target)/v15_tab1_disconnected.png") { ok = false }
 
             // 2. Single Pocket 4 Connected + Simplified Video Hint + "导入" CTA
-            let s2 = AppState()
+            let s2 = AppState(loadUserState: false)
             s2.isSnapshotPreview = true
             s2.destURL = previewDestURL
             s2.activeTab = .ditImport
@@ -174,7 +174,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderSnapshot(s2, to: "\(target)/v15_tab1_connected.png") { ok = false }
 
             // 2b. Import Mode Confirmation Sheet showing `-709-` folder preview
-            let s2Modal = AppState()
+            let s2Modal = AppState(loadUserState: false)
             s2Modal.isSnapshotPreview = true
             s2Modal.destURL = previewDestURL
             s2Modal.noteText = "阳朔"
@@ -185,7 +185,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderModalSnapshot(s2Modal, to: "\(target)/v15_tab1_import_modal.png") { ok = false }
 
             // 3. Multiple Connected Devices during Verification + 709 Restoration
-            let s3 = AppState()
+            let s3 = AppState(loadUserState: false)
             s3.isSnapshotPreview = true
             s3.destURL = previewDestURL
             s3.activeTab = .ditImport
@@ -206,7 +206,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderSnapshot(s3, to: "\(target)/v15_tab1_multidevice.png") { ok = false }
 
             // 4. Tab 2 Technical Transcode & CST Restoration
-            let s4 = AppState()
+            let s4 = AppState(loadUserState: false)
             s4.isSnapshotPreview = true
             s4.activeTab = .transcode
             s4.selectedTranscodeCategory = .prores
@@ -231,7 +231,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderSnapshot(s4, to: "\(target)/v15_tab2_restore_cst.png") { ok = false }
 
             // 5. Tab 3 LUT Studio (Fixed Canvas + Swipe Slider + Fuji Classic Neg + 12 Film LUTs)
-            let s5 = AppState()
+            let s5 = AppState(loadUserState: false)
             s5.isSnapshotPreview = true
             s5.activeTab = .lutStudio
             s5.dyeMediaMode = .photo
@@ -250,7 +250,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderSnapshot(s5, to: "\(target)/v15_tab3_lut_photo.png") { ok = false }
 
             // 6. Tab 3 LUT Studio (Video Dyeing + Kodak Portra 400)
-            let s6 = AppState()
+            let s6 = AppState(loadUserState: false)
             s6.isSnapshotPreview = true
             s6.activeTab = .lutStudio
             s6.dyeMediaMode = .video
@@ -270,7 +270,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderSnapshot(s6, to: "\(target)/v15_tab3_lut_video.png") { ok = false }
 
             // 7. v1.6.0 Tab 1 Dual-Copy Circular Gauge + Multi-Destination Presets
-            let s7 = AppState()
+            let s7 = AppState(loadUserState: false)
             s7.isSnapshotPreview = true
             s7.activeTab = .ditImport
             s7.recognizedScans = [canonScan, pocketScan]
@@ -300,7 +300,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderSnapshot(s7, to: "\(target)/v16_tab1_dualcopy.png") { ok = false }
 
             // 8. v1.6.0 Tab 2 3-Scenario Customizable Transcode (Delivery Scenario)
-            let s8 = AppState()
+            let s8 = AppState(loadUserState: false)
             s8.isSnapshotPreview = true
             s8.activeTab = .transcode
             s8.selectTranscodeScenario(.delivery)
@@ -318,7 +318,7 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
             if !renderSnapshot(s8, to: "\(target)/v16_tab2_scenarios.png") { ok = false }
 
             // 9. v1.6.0 Report Export Sheet (Task PDF + Client Weekly PDF)
-            let s9 = AppState()
+            let s9 = AppState(loadUserState: false)
             s9.isSnapshotPreview = true
             s9.reportRecords = [
                 OffloadReportRecord(
@@ -373,35 +373,8 @@ func runVerifyGUIAssetsIfRequested() -> Never? {
                 ok = false
             }
 
-            // Offline layout fixtures never open a microphone or camera.
-            let s10 = AppState()
-            s10.isSnapshotPreview = true
-            s10.isLivePreviewSelected = true
-            let desk = s10.studio
-            let devices = ["Sony ILCE-6700", "DJI Pocket 4", "iPhone 17 Pro Max"]
-            desk.sources = devices.map { LiveCameraSource(id:$0,name:$0) }
-            s10.liveCameraSources = desk.sources
-            desk.ids = devices + [""]
-            desk.selected = 1
-            if !renderSnapshot(s10,to:"\(target)/studio_idle.png") { ok = false }
-            for index in 0..<3 {
-                desk.status[index] = .running(cameraID:devices[index])
-                desk.fps[index] = 30
-            }
-            desk.scene.primary = 1
-            desk.programReady = true
-            desk.notice = "三机位布局预览 · 示例画面"
-            s10.liveCameraStatus = desk.status[1]
-            if !renderSnapshot(s10,to:"\(target)/studio_three.png") { ok = false }
-            desk.zoom = 1
-            if !renderSnapshot(s10,to:"\(target)/studio_landscape.png") { ok = false }
-            desk.geometry[1] = LiveVideoGeometry(pixelWidth:1080,pixelHeight:1920)
-            desk.received[1] = desk.geometry[1]
-            s10.liveVideoGeometry = desk.geometry[1]
-            if !renderSnapshot(s10,to:"\(target)/studio_portrait.png") { ok = false }
-
-            // 11. v2.1 Bottom-Left Settings & Archive Center
-            let s11 = AppState()
+            // 10. v2.1 Bottom-Left Settings & Archive Center
+            let s11 = AppState(loadUserState: false)
             s11.isSnapshotPreview = true
             s11.isSettingsSelected = true
             s11.launchAtLoginEnabled = true
@@ -484,7 +457,6 @@ func runHeadlessIfRequested() -> Never? {
 
 MainActor.assumeIsolated {
     _ = runVerifyGUIAssetsIfRequested()
-    _ = runVerifyLiveStudioIfRequested()
 }
 _ = runHeadlessIfRequested()
 

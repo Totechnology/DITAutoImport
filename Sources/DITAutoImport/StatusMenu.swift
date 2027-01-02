@@ -16,13 +16,12 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     private let menu = NSMenu()
     var snapshotProvider: (() -> ActiveStatusSnapshot)?
     var onOpenMainWindow: (() -> Void)?
-    var remoteMenuBuilder: ((NSMenu) -> Void)?
 
     override init() {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         if let button = statusItem.button {
-            if let img = NSImage(systemSymbolName: "externaldrive.badge.checkmark", accessibilityDescription: "DIT 自动导入") {
+            if let img = NSImage(systemSymbolName: "externaldrive.badge.checkmark", accessibilityDescription: "DIT") {
                 img.isTemplate = true
                 button.image = img
             } else {
@@ -126,11 +125,6 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(NSMenuItem.separator())
-
-        if let remoteMenuBuilder {
-            remoteMenuBuilder(menu)
-            menu.addItem(NSMenuItem.separator())
-        }
 
         let loginItem = NSMenuItem(title: "开机自启", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
         loginItem.target = self

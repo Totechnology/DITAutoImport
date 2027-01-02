@@ -27,7 +27,15 @@ jobs:
       - name: Verify Universal binary, codesign, and GUI assets
         run: |
           plutil -lint build/DITAutoImport.app/Contents/Info.plist
-          codesign -v build/DITAutoImport.app
+          codesign --verify --deep --strict build/DITAutoImport.app
+          build/DITAutoImport.app/Contents/MacOS/DITAutoImport --verify-gui-assets
+          test ! -e build/DITAutoImport.app/Contents/Resources/AudioDriver
+          for key in NSCameraUsageDescription NSMicrophoneUsageDescription NSLocalNetworkUsageDescription; do
+            if plutil -extract "$key" raw build/DITAutoImport.app/Contents/Info.plist >/dev/null 2>&1; then
+              echo "Unexpected DIT permission: $key" >&2
+              exit 1
+            fi
+          done
           lipo -info build/DITAutoImport.app/Contents/MacOS/DITAutoImport
           (cd build && shasum -a 256 -c *.dmg.sha256)
 

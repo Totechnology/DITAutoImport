@@ -1,62 +1,82 @@
 {
   "schemaVersion": 1,
   "slug": "ditautoimport",
-  "name": "DITAutoImport",
-  "nameEn": "DITAutoImport",
+  "name": "DIT",
+  "nameEn": "DIT",
   "appType": "opensource",
   "platform": "macos",
-  "sortOrder": 10,
+  "sortOrder": 20,
   "githubUrl": "https://github.com/Totechnology/DITAutoImport",
   "cliInstall": "",
-  "tagline": "多盘导卡、实况照片、ProRes 转码与 LUT 调色。直播一键切六组画中画、声音半秒叠化，支持安卓手机无线遥控切机。",
-  "taglineEn": "Offload, Live Photos, ProRes and LUT grading. Switch six PiP layouts with 0.5s audio crossfades and remote control from an Android phone.",
+  "tagline": "一次读卡，同时写入工作盘和备份盘。核对素材，生成交接报告，再制作代理和调色预览。",
+  "taglineEn": "Read a card once, copy to working and backup drives, verify the copies and deliver a report, proxies or graded previews.",
   "icon": "icon.png",
   "hero21x9": "hero-21x9.webp",
   "featureQuad": [
     {
       "image": "quad-1.webp",
       "isNew": true,
-      "versionTag": "v3.6.0 · 最新",
-      "versionTagEn": "v3.6.0 · NEW",
-      "title": "六组画中画与声音跟随",
-      "titleEn": "Six picture-in-picture shortcuts with audio follow",
-      "caption": "按 Z、X、C、B、N、M 选主画面和小窗。画面直切，声音用半秒交叉叠化。关闭 AFV 后可独立搭配麦克风。图中为示例信号。",
-      "captionEn": "Press Z, X, C, B, N or M to select a camera pair. Video cuts immediately while microphones crossfade for half a second. Turn off AFV for manual mixing. Sample feeds shown."
+      "versionTag": "v4.0.0 · 最新",
+      "versionTagEn": "v4.0.0 · NEW",
+      "title": "按拍摄日、设备和素材类型自动归档",
+      "titleEn": "Organize footage by day, device and media type",
+      "caption": "识别 Sony、DJI、Canon、Fujifilm 和 Panasonic 存储卡。导入时可保留原片、输出 Rec.709，或两者同时保存。",
+      "captionEn": "Recognize Sony, DJI, Canon, Fujifilm and Panasonic cards. Keep originals, generate Rec.709 copies or save both."
     },
     {
       "image": "quad-2.webp",
       "isNew": false,
       "versionTag": "导卡安全",
       "versionTagEn": "Offload",
-      "title": "源卡 100% 只读 · 多盘并发双拷与抽样重拷",
-      "titleEn": "100% Read-Only Multi-Drive Concurrent Offload",
-      "caption": "单次读卡并发写入多块备份盘，实时速率圆环显示，每满 3 GB 抽样校验遇到坏块自动重拷修复。",
-      "captionEn": "Concurrent multi-disk streaming with dual speed rings, 3 GB sampled MD5/SHA-256 verification & auto-retry."
+      "title": "一次读卡，多盘同步备份",
+      "titleEn": "Copy to multiple drives in one pass",
+      "caption": "以只读方式扫描源卡，查看各盘写入速率。遇到抽查不一致的文件自动重拷，也可以续传中断任务。",
+      "captionEn": "Scan cards read-only, track write speeds, retry files that fail spot checks and resume interrupted transfers."
     },
     {
       "image": "quad-3.webp",
       "isNew": false,
       "versionTag": "胶片暗房",
       "versionTagEn": "12 Film LUTs",
-      "title": "12 款富士 / 柯达 / 拍立得 120fps 卷帘调色台",
-      "titleEn": "12-Film-LUT 120fps Split-Wipe Grading Studio",
-      "caption": "内置 Classic Neg、Portra 400、Kodak 2383 等 33³ 3D LUT，支持照片（保留 EXIF）与视频批量染色及 .cube 导入。",
-      "captionEn": "Built-in Fujifilm, Kodak & Polaroid 33³ LUTs for RAW/HEIC/JPG photos and video with custom .cube import."
+      "title": "用 12 款内置 LUT 预览照片和视频",
+      "titleEn": "Preview photos and video with 12 built-in LUTs",
+      "caption": "拖动分界线对比调色前后，批量输出照片或视频。也可导入自己的 .cube 文件。",
+      "captionEn": "Drag the split view to compare looks, import custom .cube files and batch export photos or video."
     },
     {
       "image": "quad-4.webp",
       "isNew": false,
       "versionTag": "色彩与转码",
       "versionTagEn": "CST & ProRes",
-      "title": "22 种厂商 Log 色彩还原与三大场景 ProRes 转码",
-      "titleEn": "22-Camera Log CST & Scenario ProRes Transcoder",
-      "caption": "ACES RGC + AgX 色彩管线还原 S-Log3 / D-Log M / C-Log3，内置代理制作、存档备份与分发预览三大预设。",
-      "captionEn": "ACES RGC + AgX color pipeline with one-click Proxy, Archive, and Delivery presets across Apple ProRes & H.265."
+      "title": "为剪辑、存档或交付转码",
+      "titleEn": "Transcode for editing, archiving or delivery",
+      "caption": "选择代理制作、存档备份或分发预览预设，支持 ProRes 编码和 S-Log3、D-Log M、C-Log3 等素材的色彩还原。",
+      "captionEn": "Choose proxy, archive or delivery presets. Encode ProRes and convert footage from S-Log3, D-Log M, C-Log3 and other camera profiles."
     }
   ],
-  "description": "## 安装与快速上手\n\n1. 下载 **Universal `.dmg` 安装包**（原生支持 Apple Silicon 与 Intel Mac，需 macOS 13.0+）。\n2. 双击挂载并将 **DITAutoImport.app** 拖入 **Applications（应用程序）**。\n3. 首次打开如遇 macOS Gatekeeper 提示「无法验证开发者」，在终端执行放行命令：\n\n```bash\nxattr -dr com.apple.quarantine /Applications/DITAutoImport.app\n```\n\n## 五大工作区\n\n- **导卡**：五大相机品牌（Sony / DJI / Canon / Fujifilm / Panasonic）自动识别与标准化建夹，大疆 `3.04s` 短片自动合成 iPhone 原生可长按实况照片，可导出 A4 矢量拷卡报告 PDF。\n- **还原**：内置代理 / 存档 / 分发三套工程预设，支持 Apple ProRes 全系列与 22 种相机 Log 色彩空间互转。\n- **LUT**：12 款大师胶片 LUT 120fps 左右滑动对比与批量照片/视频染色。\n- **安卓遥控（可选）**：菜单栏开启「局域网遥控」并记下 PIN，手机装 `DIT-Remote.apk` 后可在同一 Wi-Fi 下遥控切机、画中画、静音推子与录制，带 Tally 回显与震动反馈。APK 下载：[DIT-Remote.apk（v3.6.1）](https://github.com/Totechnology/DITAutoImport/releases/download/v3.6.1/DIT-Remote.apk)（Android 8.0+）。\n- **直播**：按 `1–3` 切单机位，`4–6` 只切画面，`Z/X/C/B/N/M` 选画中画。画面直切，声音交叉叠化 0.5 秒。关闭 AFV 后保留手动混音。节目输出和录制中可接入或重新连接相机。混音台可增删音频轨和 Aux，支持 Audio Unit 插件。各轨用 4 倍过采样测量真峰值，达到 0 dBTP 时红色提示约 2 秒。\n- **设置**：开机自启、校验策略、PDF 周报与废纸篓安全回滚脚本中心。",
-  "descriptionEn": "## Installation\n\n1. Download the **Universal `.dmg`** (Apple Silicon + Intel, macOS 13.0+).\n2. Drag **DITAutoImport.app** into **Applications**.\n3. If macOS Gatekeeper prompts on first launch, run:\n\n```bash\nxattr -dr com.apple.quarantine /Applications/DITAutoImport.app\n```\n\n## Five Native Workspaces\n\n- **Offload**: Auto-detects Sony / DJI / Canon / Fujifilm / Panasonic cards, synthesizes DJI `3.04s` clips into Apple Live Photos, and exports vector A4 offload PDF reports.\n- **Transcode & CST**: Proxy / Archive / Delivery presets with full Apple ProRes & 22-camera Log color space transforms.\n- **LUT Studio**: 12 built-in film 3D LUTs with 120fps split-wipe preview for RAW/JPG/HEIC photos and video.\n- **Android Remote (Optional)**: Enable LAN Remote in the menu bar and note the PIN. Install `DIT-Remote.apk` on an Android 8.0+ phone on the same Wi-Fi to cut cameras, switch PiP, mute/adjust faders and control recording with live Tally and haptic feedback. Download: [DIT-Remote.apk (v3.6.1)](https://github.com/Totechnology/DITAutoImport/releases/download/v3.6.1/DIT-Remote.apk).\n- **Live Switcher**: Use `1–3` for single shots, `4–6` for video-only cuts and `Z/X/C/B/N/M` for picture-in-picture. Video cuts immediately and audio crossfades for 0.5 seconds. Disable AFV to keep a manual mix. Add or reconnect cameras while recording or sending clean video. Add or remove audio and Aux tracks, load Audio Unit effects and monitor 4× oversampled True Peak levels. A red warning stays visible for about two seconds at or above 0 dBTP.\n- **Settings**: Checksum policy, PDF reports, and safe rollback script archive.",
+  "description": "## 安装\n\n适用于 macOS 13 及以上版本的 Apple 芯片和 Intel Mac。打开 Universal 磁盘映像，将 **DITAutoImport.app** 拖入「应用程序」。\n\n## 从存储卡到素材交接\n\n1. **导卡**　插入存储卡，核对机位名称和拍摄日期，填写项目备注。选择工作盘和备份盘，确认需要原片、Rec.709 副本还是两者。支持将符合条件的 DJI 短片合成为 Apple 实况照片。\n2. **校验与交接**　在设置中选择校验策略。拷贝完成后核对结果，导出 PDF 拷卡报告。中断的任务可在下次连接后续传。\n3. **转码**　按用途制作剪辑代理、存档母版或分发预览。\n4. **LUT**　对比照片和视频的调色效果，批量输出选定风格。\n\n从 4.0 开始，多机位直播和安卓监看由独立应用 **TALLY** 提供。",
+  "descriptionEn": "## Installation\n\nOn Apple silicon or Intel Macs running macOS 13 or later, open the Universal disk image and drag **DITAutoImport.app** into Applications.\n\n## From card to handoff\n\n1. **Offload**　Confirm the camera name and date, add a project note and select working and backup drives. Keep originals, create Rec.709 copies or save both. Eligible DJI clips can become Apple Live Photos.\n2. **Verify and report**　Choose a verification policy in Settings, check the results and export a PDF report. Resume interrupted copies after reconnecting the drives.\n3. **Transcode**　Create editing proxies, archive masters or delivery previews.\n4. **Grade**　Compare looks on photos and video before applying a LUT to an entire batch.\n\nStarting with DIT 4.0, multicamera switching and Android monitoring are available in **TALLY** as a separate app.",
   "releases": [
+    {
+      "version": "4.0.0",
+      "buildNumber": "24",
+      "platformLabel": "DMG",
+      "releaseDate": "2027-01-02T13:40:00.000Z",
+      "minSystem": "13.0",
+      "installerPath": "build/DITAutoImport-v4.0.0-Universal.dmg",
+      "changelog": "多机位直播与安卓监看独立为 TALLY。DIT 保留导卡、双盘备份、校验、实况照片、转码和 LUT 调色，沿用原来的应用标识和导入记录。",
+      "changelogEn": "Multicamera switching and Android monitoring move to TALLY. DIT keeps offload, backup, verification, Live Photos, transcoding and LUT grading, with the same app identifier and import history."
+    },
+    {
+      "version": "3.7.0",
+      "buildNumber": "22",
+      "platformLabel": "DMG",
+      "releaseDate": "2027-01-02T10:40:00.000Z",
+      "minSystem": "13.0",
+      "installerPath": "build/DITAutoImport-v3.7.0-Universal.dmg",
+      "changelog": "- **Sony A6700 USB 防卡顿与帧率诊断**：独立 6 槽 `IOSurface` 缓冲池立即释放驱动缓冲，启动单次协商格式（避开 4K 15fps 挡位），新增每路输入/输出/丢帧统计与单机位独立断流重连。\n- **iPhone 连续互通相机取景分离**：自动关闭人物居中，区分「系统选镜 / 固定取景」与 `1× / 1.5× / 2× / 3×` 数码裁切，如实反馈物理镜头锁定状态。\n- **调音台「麦全开」与内置安卓节目监看**：一键打开全部已接麦克风并在切机、画中画与多画面间保持混音（保留手动 `M/S`）；主程序直接内置局域网 `GET /api/preview.jpg` 节目画面监看与 `monitorVersion: 2` 扩展状态。",
+      "changelogEn": "- **Sony A6700 USB isolation & FPS diagnostics**: Dedicated 6-buffer IOSurface pool, single-pass 30fps format negotiation, per-camera input/output/drop telemetry and isolated watchdog recovery.\n- **iPhone Continuity Camera framing**: Auto-disables Center Stage, separates system lens picker & lock status from 1x–3x centered digital crop.\n- **All-Mics mixer mode & built-in Android PGM preview**: One-click All-Mics mode preserves active mics and manual M/S across cuts, PiP and mosaic; built-in `/api/preview.jpg` LAN PGM monitor (`monitorVersion: 2`)."
+    },
     {
       "version": "3.6.1",
       "buildNumber": "21",
@@ -64,8 +84,8 @@
       "releaseDate": "2026-12-29T04:00:00.000Z",
       "minSystem": "13.0",
       "installerPath": "build/DITAutoImport-v3.6.1-Universal.dmg",
-      "changelog": "新增可选的局域网遥控（菜单栏开关，默认关闭，端口 47832 + 6 位 PIN）与 Android 原生导播台 App：支持手机切机 `1–6`、六组画中画 `Z–M`、AFV、静音/推子与录制控制，带 Tally 回显和震动反馈。导播原有功能零改动（自检与 57 项直播回归全过）。\n\n[下载安卓遥控器 DIT-Remote.apk](https://github.com/Totechnology/DITAutoImport/releases/download/v3.6.1/DIT-Remote.apk)（Android 8.0+；仅限同一局域网使用，勿映射公网）。",
-      "changelogEn": "Adds optional LAN remote control (menu-bar toggle, off by default, port 47832 + 6-digit PIN) and a native Android switcher app: cut cameras 1-6, six PiP layouts Z-M, AFV, mute/faders and recording with live Tally and haptic feedback. Zero changes to existing switcher logic (full self-tests and 57 live checks pass).\n\n[Download Android remote DIT-Remote.apk](https://github.com/Totechnology/DITAutoImport/releases/download/v3.6.1/DIT-Remote.apk) (Android 8.0+, LAN only)."
+      "changelog": "新增可选的局域网遥控（菜单栏开关，默认关闭，端口 47832 + 6 位 PIN）与 Android 原生导播台 App：支持手机切机 `1–6`、六组画中画 `Z–M`、AFV、静音/推子与录制控制，带 Tally 回显和震动反馈。导播原有功能零改动（自检与 57 项直播回归全过）。\n\n[下载安卓导播台 2.0.0](/downloads/ditautoimport/DIT-Remote-2.0.0.apk)（Android 8.0+；仅限同一局域网使用，勿映射公网）。",
+      "changelogEn": "Adds optional LAN remote control (menu-bar toggle, off by default, port 47832 + 6-digit PIN) and a native Android switcher app: cut cameras 1-6, six PiP layouts Z-M, AFV, mute/faders and recording with live Tally and haptic feedback. Zero changes to existing switcher logic (full self-tests and 57 live checks pass).\n\n[Download Android Remote 2.0.0](/downloads/ditautoimport/DIT-Remote-2.0.0.apk) (Android 8.0+, LAN only)."
     },
     {
       "version": "3.6.0",

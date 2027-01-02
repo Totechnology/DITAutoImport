@@ -45,15 +45,8 @@ elif [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then
     SWIFT_EXTRA_FLAGS=(--disable-sandbox --build-system native --sdk "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk")
 fi
 
-# Build virtual audio loopback driver ("DIT 的声音采集")
-if [[ "$UNIVERSAL" -eq 1 ]]; then
-    "$ROOT_DIR/scripts/build-audio-driver.sh" --universal
-else
-    "$ROOT_DIR/scripts/build-audio-driver.sh"
-fi
-
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/Fonts" "$APP_DIR/Contents/Resources/Assets" "$APP_DIR/Contents/Resources/Bin" "$APP_DIR/Contents/Resources/AudioDriver"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/Fonts" "$APP_DIR/Contents/Resources/Assets" "$APP_DIR/Contents/Resources/Bin"
 
 if [[ "$UNIVERSAL" -eq 1 ]]; then
     echo "Building Universal Binary (arm64 + x86_64)..."
@@ -87,13 +80,6 @@ cp "$ROOT_DIR/Resources/Bin/HandBrakeCLI" "$APP_DIR/Contents/Resources/Bin/HandB
 chmod +x "$APP_DIR/Contents/Resources/Bin/HandBrakeCLI"
 xattr -dr com.apple.quarantine "$APP_DIR/Contents/Resources/Bin/HandBrakeCLI" 2>/dev/null || true
 codesign -s - --force "$APP_DIR/Contents/Resources/Bin/HandBrakeCLI"
-
-# Bundle DITAudioCapture.driver ("DIT 的声音采集")
-if [[ -d "$ROOT_DIR/build/DITAudioCapture.driver" ]]; then
-    cp -R "$ROOT_DIR/build/DITAudioCapture.driver" "$APP_DIR/Contents/Resources/AudioDriver/DITAudioCapture.driver"
-    xattr -dr com.apple.quarantine "$APP_DIR/Contents/Resources/AudioDriver/DITAudioCapture.driver" 2>/dev/null || true
-    codesign -s - --force --deep "$APP_DIR/Contents/Resources/AudioDriver/DITAudioCapture.driver"
-fi
 
 # Generate AppIcon.icns from app_icon.png (fallback to cached verified icns if iconutil fails on beta SDK)
 APP_ICON_SRC="$ROOT_DIR/Resources/Assets/app_icon.png"

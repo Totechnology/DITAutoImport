@@ -116,19 +116,18 @@ struct PhotoLUTQueueItem: Identifiable {
 
 @MainActor
 final class AppState: ObservableObject {
-    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.6.0"
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "4.0.0"
     static let versionLabel = version.split(separator: ".").prefix(2).joined(separator: ".")
 
     var isSnapshotPreview: Bool = false
     @Published var activeTab: AppTab = .ditImport {
         didSet {
-            if isLivePreviewSelected { isLivePreviewSelected = false }
             if isSettingsSelected { isSettingsSelected = false }
         }
     }
 
     // Shared Creative LUT Library Cache
-    @Published var availableLUTs: [LUTItem] = LUTLibrary.shared.allLUTs()
+    @Published var availableLUTs: [LUTItem] = []
 
     // Tab 1: DIT Import State
     @Published var recognizedScans: [ScanResult] = []
@@ -140,7 +139,7 @@ final class AppState: ObservableObject {
     @Published var noteText: String = ""
     @Published var destURL: URL = DestinationBookmarkStore.defaultDesktopURL
     @Published var extraDestURLs: [URL] = []
-    @Published var destinationPresets: [DestinationPreset] = DestinationPresetStore.shared.list()
+    @Published var destinationPresets: [DestinationPreset] = []
     @Published var activeDestinationPresetID: UUID? = nil
     @Published var hashAlgorithm: HashAlgorithm = .md5
     @Published var showSavePresetBar: Bool = false
@@ -149,7 +148,7 @@ final class AppState: ObservableObject {
 
     // Report Sheet & Persistent Offload Reports
     @Published var showReportSheet: Bool = false
-    @Published var reportRecords: [OffloadReportRecord] = OffloadReportStore.shared.allRecords()
+    @Published var reportRecords: [OffloadReportRecord] = []
 
     // Live Circular Progress Gauge & Real-Time Speed Telemetry
     @Published var copyDestCount: Int = 1
@@ -230,37 +229,14 @@ final class AppState: ObservableObject {
     @Published var videoDyeStatusText: String = "添加 MP4 / MOV / MXF 视频后即可套用 LUT 渲染导出"
     @Published var previewVideoURL: URL?
 
-    // Tab 4 · Live studio
-    lazy var studio = LiveStudio()
-    @Published var isLivePreviewSelected = false {
-        didSet {
-            guard oldValue != isLivePreviewSelected else { return }
-            if isLivePreviewSelected {
-                if isSettingsSelected { isSettingsSelected = false }
-                onRefreshLiveCameras?()
-            } else if !studio.locked && !studio.recording && studio.outputs.isEmpty {
-                onStopLivePreview?()
-            }
-        }
-    }
     @Published var isSettingsSelected = false {
         didSet {
             guard oldValue != isSettingsSelected else { return }
             if isSettingsSelected {
-                if isLivePreviewSelected { isLivePreviewSelected = false }
                 reportRecords = OffloadReportStore.shared.allRecords()
             }
         }
     }
-    @Published var liveCameraSources: [LiveCameraSource] = []
-    @Published var liveCameraStatus: LiveCameraPreviewStatus = .idle
-    /// Current signal geometry; drives the 16:9 fill / 9:16 portrait layout switch.
-    @Published var liveVideoGeometry: LiveVideoGeometry = .landscape16x9
-    /// Whether the clean output window (OBS / 抖音直播助手 capture source) is open.
-    @Published var isLiveOutputWindowOpen: Bool = false
-
-    var onRefreshLiveCameras: (() -> Void)?
-    var onStopLivePreview: (() -> Void)?
 
     // Callbacks (Tab 1)
     var onStartImport: (([ScanResult], String, URL, [URL], HashAlgorithm, VideoImportExportMode, TranscodeCodecPreset, ColorSpaceProfile?) -> Void)?
@@ -321,7 +297,13 @@ final class AppState: ObservableObject {
     var onStartVideoDyeBatch: (() -> Void)?
     var onCancelVideoDyeBatch: (() -> Void)?
 
-    init() {
+    init(loadUserState: Bool = true) {
+        // Offline UI snapshots must not refresh bookmarks or trigger
+        // HistoryStore's migration of the user's legacy history file.
+        guard loadUserState else { return }
+        availableLUTs = LUTLibrary.shared.allLUTs()
+        destinationPresets = DestinationPresetStore.shared.list()
+        reportRecords = OffloadReportStore.shared.allRecords()
         let last = DestinationBookmarkStore.lastSelectedURL()
         if let last = last,
            last.standardizedFileURL.path != DestinationBookmarkStore.defaultDesktopURL.standardizedFileURL.path {

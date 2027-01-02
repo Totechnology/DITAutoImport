@@ -43,7 +43,7 @@ struct MainWindowView: View {
                         .frame(width: 1)
 
                     VStack(spacing: 0) {
-                        if !state.isLivePreviewSelected && !state.isSettingsSelected && state.activeTab == .ditImport {
+                        if !state.isSettingsSelected && state.activeTab == .ditImport {
                             utilityToolbar
                             Rectangle()
                                 .fill(LinenTheme.line.opacity(0.65))
@@ -58,8 +58,6 @@ struct MainWindowView: View {
 
                         if state.isSettingsSelected {
                             SettingsView(state: state)
-                        } else if state.isLivePreviewSelected {
-                            LivePreviewView(state: state)
                         } else {
                             switch state.activeTab {
                             case .ditImport:
@@ -90,9 +88,6 @@ struct MainWindowView: View {
         .onChange(of: state.activeTab) { _ in
             dropdownManager.dismiss()
         }
-        .onChange(of: state.isLivePreviewSelected) { _ in
-            dropdownManager.dismiss()
-        }
         .onChange(of: state.isSettingsSelected) { _ in
             dropdownManager.dismiss()
         }
@@ -105,26 +100,6 @@ struct MainWindowView: View {
         let (statusTitle, linkColor): (String, Color) = {
             if state.isSettingsSelected {
                 return ("系统设置 · 全局偏好", LinenTheme.clay)
-            }
-            if state.isLivePreviewSelected {
-                switch state.liveCameraStatus {
-                case .running:
-                    let size = state.liveVideoGeometry
-                    let monitor = size.isPortrait ? "竖屏监看" : "监看中"
-                    let status = state.isLiveOutputWindowOpen ? "纯净输出已开启" : "\(size.pixelWidth) × \(size.pixelHeight)"
-                    return ("\(monitor) · \(status)", LinenTheme.sage)
-                case .starting:
-                    return ("正在连接相机…", LinenTheme.clay)
-                case .requestingPermission:
-                    return ("等待摄像头授权", LinenTheme.ochre)
-                case .failed:
-                    return ("相机连接异常", LinenTheme.rose)
-                case .idle:
-                    return (
-                        state.liveCameraSources.isEmpty ? "未检测到相机" : "可用视频源 · \(state.liveCameraSources.count) 路",
-                        state.liveCameraSources.isEmpty ? LinenTheme.ink3 : LinenTheme.sage
-                    )
-                }
             }
             if !isConnected { return ("待机 · 未连卡", LinenTheme.rose) }
             return ("已接入 \(state.recognizedScans.count) 台设备", state.isJobRunning ? LinenTheme.clay : LinenTheme.sage)
@@ -171,7 +146,7 @@ struct MainWindowView: View {
                             .frame(width: 6.5, height: 6.5)
                         Text(statusTitle)
                             .font(DITFont.medium(10.5))
-                            .foregroundColor((isConnected || state.isLivePreviewSelected || state.isSettingsSelected) ? LinenTheme.ink : LinenTheme.ink2)
+                            .foregroundColor((isConnected || state.isSettingsSelected) ? LinenTheme.ink : LinenTheme.ink2)
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 10)
@@ -185,7 +160,7 @@ struct MainWindowView: View {
                 Spacer()
 
                 HStack(spacing: 7) {
-                    Text("DIT Auto Import")
+                    Text("DIT")
                         .font(.custom("Snell Roundhand", size: 25).weight(.bold))
                         .foregroundColor(LinenTheme.ink)
                         .padding(.vertical, 2)
@@ -226,7 +201,7 @@ struct MainWindowView: View {
         )
     }
 
-    // MARK: - Left Navigation Rail (Top: 导卡 / 还原 / LUT / 直播 · Bottom: 设置)
+    // MARK: - Left Navigation Rail (Top: 导卡 / 还原 / LUT · Bottom: 设置)
 
     private var leftNavigationRail: some View {
         VStack(spacing: 10) {
@@ -235,24 +210,12 @@ struct MainWindowView: View {
                     navRailTile(
                         title: tab.title,
                         systemImage: tab.systemImage,
-                        active: !state.isSettingsSelected && !state.isLivePreviewSelected && (state.activeTab == tab)
+                        active: !state.isSettingsSelected && (state.activeTab == tab)
                     ) {
                         withAnimation(.easeOut(duration: 0.14)) {
                             state.isSettingsSelected = false
-                            state.isLivePreviewSelected = false
                             state.activeTab = tab
                         }
-                    }
-                }
-
-                navRailTile(
-                    title: "直播",
-                    systemImage: (state.isLivePreviewSelected && !state.isSettingsSelected) ? "video.fill" : "video",
-                    active: state.isLivePreviewSelected && !state.isSettingsSelected
-                ) {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        state.isSettingsSelected = false
-                        state.isLivePreviewSelected = true
                     }
                 }
             }

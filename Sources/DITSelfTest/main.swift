@@ -21,171 +21,6 @@ func check(_ cond: Bool, _ name: String) {
     }
 }
 
-@MainActor
-func waitForCameraCheck(_ condition: () -> Bool) async {
-    let deadline = ContinuousClock.now + .seconds(5)
-    while !condition() && ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(20))
-    }
-}
-
-@MainActor
-func checkLiveCameraPreview() async {
-    let preview = LiveCameraPreview()
-    let missingCameraID = UUID().uuidString
-    var sources: [LiveCameraSource]?
-    var statuses: [LiveCameraPreviewStatus] = []
-    var publishedLayer = false
-    preview.onSourcesChanged = { sources = $0 }
-    preview.onPreviewChanged = { status, layer in
-        statuses.append(status)
-        publishedLayer = publishedLayer || layer != nil
-    }
-
-    preview.refreshSources()
-    preview.start(cameraID: missingCameraID)
-    await waitForCameraCheck {
-        if case .failed? = statuses.last { return sources != nil }
-        return false
-    }
-    check(sources.map { Set($0.map(\.id)).count == $0.count } == true, "Live camera discovery returns unique source IDs")
-    if case .failed? = statuses.last {
-        check(!publishedLayer && !statuses.contains(.requestingPermission), "Missing camera fails before permission or preview")
-    } else {
-        check(false, "Missing camera reports a failure")
-    }
-
-    sources = nil
-    statuses.removeAll()
-    preview.start(cameraID: missingCameraID)
-    preview.stop()
-    preview.refreshSources()
-    await waitForCameraCheck { sources != nil }
-    check(
-        sources != nil && statuses == [.starting(cameraID: missingCameraID), .idle] && !publishedLayer,
-        "Stopping a pending camera request clears preview and ignores stale completion"
-    )
-
-    // v2.1 Live Camera Real-Time Metal Log -> Rec.709 CST Checks
-    preview.setInputColorSpace(.sonySLog3Cine)
-    check(preview.isCSTActive && preview.inputColorSpace == .sonySLog3Cine, "LiveCameraPreview activates real-time CST when Log profile is mounted")
-    preview.setCSTBypassed(true)
-    check(!preview.isCSTActive && preview.isCSTBypassed, "LiveCameraPreview Hold-to-Compare bypass temporarily suspends CST")
-    preview.setCSTBypassed(false)
-    preview.setInputColorSpace(.rec709)
-    check(!preview.isCSTActive, "LiveCameraPreview returns to zero-overhead Rec.709 passthrough")
-
-    let wide = LiveVideoGeometry.landscape16x9
-    let tall = LiveVideoGeometry(pixelWidth: 1080, pixelHeight: 1920)
-    let fourThree = LiveVideoGeometry(pixelWidth: 1440, pixelHeight: 1080)
-    check(wide.isLandscape16x9 && !tall.isLandscape16x9 && !fourThree.isLandscape16x9,
-          "Only widescreen 16:9 inputs default to fill")
-    let mat = CGSize(width: 1790, height: 934)  // Reference window
-    let fill = wide.pictureRect(in: mat, fill: true)
-    let fit = wide.pictureRect(in: mat, fill: false)
-    check(fill.width == mat.width && fill.height > mat.height && fill.midY == mat.height / 2,
-          "16:9 fills the monitor with symmetric vertical crop")
-    check(fit.height == mat.height && fit.width < mat.width && fit.midX == mat.width / 2,
-          "Fit keeps the whole frame centered")
-    let narrow = wide.pictureRect(in: CGSize(width: 800, height: 600), fill: true)
-    check(narrow.minX < 0 && narrow.maxX > 800 && narrow.height == 600,
-          "Narrow monitors crop the left and right equally")
-    check(tall.pictureRect(in: CGSize(width: 360, height: 640), fill: false) == CGRect(x: 0, y: 0, width: 360, height: 640),
-          "9:16 portrait uses the full height of its exact viewport")
-    check(fourThree.pictureRect(in: CGSize(width: 960, height: 540), fill: false).width == 720 &&
-          wide.pictureRect(in: .zero, fill: true) == .zero, "4:3 and collapsed viewports are safe")
-
-    var pbOpt: CVPixelBuffer?
-    // An ordinary CPU-backed buffer also works on headless runners without IOSurface.
-    let cvStatus = CVPixelBufferCreate(kCFAllocatorDefault, 64, 36, kCVPixelFormatType_32BGRA, nil, &pbOpt)
-    if cvStatus == kCVReturnSuccess, let pb = pbOpt {
-        CVPixelBufferLockBaseAddress(pb, [])
-        if let base = CVPixelBufferGetBaseAddress(pb) {
-            let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
-            // Fill with Sony S-Log3 lifted black pedestal (~24/255 = 0.094, which looks milky grey in raw Log)
-            for y in 0..<CVPixelBufferGetHeight(pb) {
-                let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt8.self)
-                for x in 0..<CVPixelBufferGetWidth(pb) {
-                    row[x * 4 + 0] = 24 // B
-                    row[x * 4 + 1] = 24 // G
-                    row[x * 4 + 2] = 24 // R
-                    row[x * 4 + 3] = 255
-                }
-            }
-        }
-        CVPixelBufferUnlockBaseAddress(pb, [])
-
-        for rotation in LiveVideoRotation.allCases {
-            let frame = LiveCameraPreview.renderMonitorFrame(
-                pixelBuffer: pb, profile: .rec709, bypass: false, rotation: rotation,
-                mirrored: false, outputEnabled: true
-            )
-            let vertical = rotation == .clockwise || rotation == .counterclockwise
-            check(frame?.geometry.isPortrait == vertical && frame?.monitor.width == (vertical ? 36 : 64)
-                  && frame?.monitor.height == (vertical ? 64 : 36) && frame?.clean === frame?.monitor,
-                  "Shared clean frame and correct orientation at \(rotation.rawValue)°")
-        }
-        if let comparison = LiveCameraPreview.renderMonitorFrame(
-            pixelBuffer: pb, profile: .sonySLog3Cine, bypass: true, rotation: .clockwise,
-            mirrored: false, outputEnabled: true
-        ), let monitorData = comparison.monitor.dataProvider?.data, let cleanData = comparison.clean?.dataProvider?.data {
-            check(CFDataGetBytePtr(monitorData)![0] >= 20 && CFDataGetBytePtr(cleanData)![0] <= 6
-                  && comparison.clean?.width == 36 && comparison.geometry.isPortrait,
-                  "Holding Log comparison keeps the portrait clean feed graded")
-        } else { check(false, "Rendered Log comparison and clean feed") }
-        let passthruCG = LiveCameraPreview.renderCSTFrame(pixelBuffer: pb, input: .rec709, output: .rec709)
-        let restoredCG = LiveCameraPreview.renderCSTFrame(pixelBuffer: pb, input: .sonySLog3Cine, output: .rec709)
-        if let pCG = passthruCG, let rCG = restoredCG,
-           let pData = pCG.dataProvider?.data, let rData = rCG.dataProvider?.data {
-            let pPtr = CFDataGetBytePtr(pData)!
-            let rPtr = CFDataGetBytePtr(rData)!
-            let rawLuma = Int(pPtr[0])
-            let restoredLuma = Int(rPtr[0])
-            check(
-                rawLuma >= 20 && restoredLuma <= 6,
-                "LiveCameraPreview CST restores S-Log3 lifted black pedestal (\(rawLuma)/255 -> \(restoredLuma)/255 true Rec.709 black)"
-            )
-        } else {
-            check(false, "LiveCameraPreview.renderCSTFrame rendered valid CGImages")
-        }
-    } else {
-        check(false, "Allocated CVPixelBuffer for live CST test")
-    }
-}
-
-func finishWithLiveCameraChecks(onlyLiveCamera: Bool = false) -> Never {
-    Task { @MainActor in
-        checkStudio()
-        await checkLiveCameraPreview()
-        await checkStudioMedia()
-        if failCount == 0 {
-            print(onlyLiveCamera ? "LIVE CAMERA PASS" : "ALL PASS")
-        } else {
-            print("FAILED \(failCount) checks")
-        }
-        exit(failCount == 0 ? 0 : 1)
-    }
-    dispatchMain()
-}
-
-if CommandLine.arguments.contains("--live-mixer-only") {
-    Task { @MainActor in
-        checkMixer()
-        await checkMusicAndTaps()
-        exit(failCount == 0 ? 0 : 1)
-    }
-    dispatchMain()
-}
-
-if CommandLine.arguments.contains("--studio-logic-only") {
-    checkStudio()
-    exit(failCount == 0 ? 0 : 1)
-}
-
-if CommandLine.arguments.contains("--live-camera-only") {
-    finishWithLiveCameraChecks(onlyLiveCamera: true)
-}
-
 // MARK: - Synthetic MP4 Box Builder for MP4Probe tests
 
 func u32BE(_ v: UInt32) -> Data {
@@ -575,9 +410,6 @@ do {
     check(blackOut < 0.01, "AgX rendering keeps S-Log3 black at Rec.709 0 (got \(String(format: "%.4f", blackOut)))")
     check(grayOut > 0.38 && grayOut < 0.52, "AgX rendering puts S-Log3 18% grey at video mid grey (got \(String(format: "%.4f", grayOut)))")
     check(whiteOut > 0.95 && whiteOut <= 1.0, "AgX rendering rolls S-Log3 clip white into Rec.709 peak (got \(String(format: "%.4f", whiteOut)))")
-
-    let portrait = LiveVideoGeometry(pixelWidth: 1080, pixelHeight: 1920)
-    check(portrait.isPortrait && !LiveVideoGeometry.landscape16x9.isPortrait && abs(LiveVideoGeometry.landscape16x9.aspectRatio - 16.0 / 9.0) < 1e-6, "LiveVideoGeometry reports portrait / 16:9 correctly")
 
     check(ColorSpaceProfile.recommendedInput(for: .dji, modelToken: "Pocket4") == .djiDLog, "Pocket4 recommends DJI D-Log")
     check(ColorSpaceProfile.recommendedInput(for: .sony, modelToken: "FX3") == .sonySLog3Cine, "FX3 recommends Sony S-Log3.Cine")
@@ -1356,4 +1188,9 @@ do {
     check(false, "End-to-end test threw unexpected error: \(error)")
 }
 
-finishWithLiveCameraChecks()
+if failCount == 0 {
+    print("ALL PASS")
+} else {
+    print("FAILED \(failCount) checks")
+}
+exit(failCount == 0 ? 0 : 1)
